@@ -32,14 +32,16 @@ def token_response() -> io.BytesIO:
     return fake_response({"access_token": "test-token", "scope": "read_orders"})
 
 
-def orders_response(*nodes: dict, has_next_page: bool = False) -> io.BytesIO:
+def orders_response(
+    *nodes: dict, has_next_page: bool = False, end_cursor: str | None = None
+) -> io.BytesIO:
     """The shape Shopify's GraphQL API returns: data -> orders -> edges -> node."""
     return fake_response(
         {
             "data": {
                 "orders": {
                     "edges": [{"node": node} for node in nodes],
-                    "pageInfo": {"hasNextPage": has_next_page},
+                    "pageInfo": {"hasNextPage": has_next_page, "endCursor": end_cursor},
                 }
             }
         }
@@ -134,6 +136,71 @@ class FetchOrdersTest(unittest.TestCase):
         self.assertEqual(
             body["variables"]["queryStr"], "updated_at:>='2026-11-20T15:00:00Z'"
         )
+
+    # --- Pagination: keep fetching until hasNextPage is false ---
+
+    def test_full_sync_returns_every_page_in_order(self):
+        nodes = [order_node(n) for n in range(120)]
+        orders, requests = self.fetch(
+            token_response(),
+            orders_response(*nodes[:50], has_next_page=True, end_cursor="c1"),
+            orders_response(*nodes[50:100], has_next_page=True, end_cursor="c2"),
+            orders_response(*nodes[100:]),
+        )
+
+        self.assertEqual(len(orders), 120)
+        self.assertEqual(
+            [o.source_order_id for o in orders], [n["id"] for n in nodes]
+        )
+        # One token request, then one request per page.
+        self.assertEqual(len(requests), 4)
+
+    def test_burst_inside_overlap_window_is_fully_returned(self):
+        # 80 orders all updated in the same second, inside the 15-minute overlap
+        # (sync_shopify passes since = watermark - 15 min). Without pagination
+        # every run would see the same first 50 and the watermark would never
+        # move past them.
+        since = datetime(2026, 11, 20, 14, 45, tzinfo=timezone.utc)
+        nodes = [order_node(n, updated_at="2026-11-20T14:50:00Z") for n in range(80)]
+        orders, requests = self.fetch(
+            token_response(),
+            orders_response(*nodes[:50], has_next_page=True, end_cursor="c1"),
+            orders_response(*nodes[50:]),
+            since=since,
+        )
+
+        self.assertEqual(len(orders), 80)
+        self.assertEqual(len({o.source_order_id for o in orders}), 80)
+        # The since filter is sent on every page, not just the first.
+        for request in requests[1:]:
+            body = json.loads(request.data)
+            self.assertEqual(
+                body["variables"]["queryStr"], "updated_at:>='2026-11-20T14:45:00Z'"
+            )
+
+    def test_next_request_carries_the_cursor(self):
+        _, requests = self.fetch(
+            token_response(),
+            orders_response(order_node(1), has_next_page=True, end_cursor="cursor-abc"),
+            orders_response(order_node(2)),
+        )
+
+        first = json.loads(requests[1].data)
+        second = json.loads(requests[2].data)
+        self.assertIsNone(first["variables"]["after"])
+        self.assertEqual(second["variables"]["after"], "cursor-abc")
+        self.assertIn("pageInfo", first["query"])
+
+    def test_requests_one_token_per_fetch(self):
+        _, requests = self.fetch(
+            token_response(),
+            orders_response(order_node(1), has_next_page=True, end_cursor="c1"),
+            orders_response(order_node(2)),
+        )
+
+        token_requests = [r for r in requests if r.full_url.endswith("/oauth/access_token")]
+        self.assertEqual(len(token_requests), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

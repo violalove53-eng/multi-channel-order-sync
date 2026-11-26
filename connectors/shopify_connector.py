@@ -10,10 +10,11 @@ from core.connector import OrderConnector
 from core.models import RawOrder
 
 API_VERSION = "2026-10"
+PAGE_SIZE = 50
 
 ORDERS_QUERY = """
-query ShopifyOrders($first: Int!, $queryStr: String) {
-  orders(first: $first, query: $queryStr, sortKey: UPDATED_AT) {
+query ShopifyOrders($first: Int!, $queryStr: String, $after: String) {
+  orders(first: $first, after: $after, query: $queryStr, sortKey: UPDATED_AT) {
     edges {
       node {
 	id
@@ -34,6 +35,7 @@ query ShopifyOrders($first: Int!, $queryStr: String) {
       }
     }
   }
+    pageInfo { hasNextPage endCursor }
  } 
 }
 """
@@ -92,25 +94,33 @@ class ShopifyConnector(OrderConnector):
         if since is not None:
             stamp = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             query_str = f"updated_at:>='{stamp}'"
-        payload = json.dumps({"query": ORDERS_QUERY,
-                              "variables": {"first": 50, "queryStr": query_str}}).encode()
-        req = urllib.request.Request(
-            f"https://{self.store_domain}/admin/api/{API_VERSION}/graphql.json",
-            data=payload,
-            headers={"Content-Type": "application/json",
-                     "X-Shopify-Access-Token": token},
-            method="POST")
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.load(resp)
-        if "errors" in data:
-            raise RuntimeError(f"Shopify GraphQL errors: {data['errors']}")
         orders = []
-        for edge in data["data"]["orders"]["edges"]:  # First page only for tonight; 4 orders is enough. Pagination comes tomorrow night
-            node = edge["node"]
-            orders.append(RawOrder(
-                source="shopify",
-                source_order_id=node["id"],  # Use the gid as the unique key, not a display name like #1004
-                source_updated_at=datetime.fromisoformat(node["updatedAt"].replace("Z", "+00:00")),
-                payload=node))
-        return orders 
-
+        after = None
+        while True:  # Keep paging until Shopify says there is no next page, so a full sync gets every order
+            payload = json.dumps({"query": ORDERS_QUERY,
+                                  "variables": {"first": PAGE_SIZE, "queryStr": query_str,
+                                                "after": after}}).encode()
+            req = urllib.request.Request(
+                f"https://{self.store_domain}/admin/api/{API_VERSION}/graphql.json",
+                data=payload,
+                headers={"Content-Type": "application/json",
+                         "X-Shopify-Access-Token": token},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.load(resp)
+            if "errors" in data:
+                raise RuntimeError(f"Shopify GraphQL errors: {data['errors']}")
+            page = data["data"]["orders"]
+            for edge in page["edges"]:
+                node = edge["node"]
+                orders.append(RawOrder(
+                    source="shopify",
+                    source_order_id=node["id"],  # Use the gid as the unique key, not a display name like #1004
+                    source_updated_at=datetime.fromisoformat(node["updatedAt"].replace("Z", "+00:00")),
+                    payload=node))
+            page_info = page["pageInfo"]
+            if not page_info["hasNextPage"]:
+                break
+            after = page_info["endCursor"]
+        # Callers should only advance their watermark (max updatedAt) from this full list, never from one page
+        return orders
