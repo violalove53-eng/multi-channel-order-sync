@@ -10,26 +10,45 @@ from decimal import Decimal
 
 from core.models import CanonicalOrder, RawOrder
 
-# displayFinancialStatus values that mean the order is over
-_CANCELLED_FINANCIAL = {"VOIDED", "EXPIRED"}
-# displayFinancialStatus values that mean the money has arrived
-_PAID_FINANCIAL = {"PAID", "PARTIALLY_REFUNDED"}
+# Every displayFinancialStatus / displayFulfillmentStatus value we know how to map.
+# Anything else (a value Shopify adds later, a typo, a missing field) raises,
+# so it can't be silently filed as UNPAID.
+KNOWN_FINANCIAL = {
+    "PENDING", "AUTHORIZED", "PARTIALLY_PAID",   # money not fully in yet
+    "PAID", "PARTIALLY_REFUNDED",                # money in
+    "REFUNDED",
+    "VOIDED", "EXPIRED",                         # order is over
+}
+KNOWN_FULFILLMENT = {
+    "UNFULFILLED", "PARTIALLY_FULFILLED", "FULFILLED", "RESTOCKED",
+    "PENDING_FULFILLMENT", "OPEN", "IN_PROGRESS", "ON_HOLD", "SCHEDULED",
+    "REQUEST_DECLINED",
+}
 
 
 def map_status(financial: str | None, fulfillment: str | None) -> str:
     """Collapse Shopify's two status fields into the canonical status enum.
 
-    Shopify's order node doesn't report delivery, so DELIVERED never comes from here.
+    Raises ValueError for any value not in KNOWN_FINANCIAL / KNOWN_FULFILLMENT,
+    including None. Shopify's order node doesn't report delivery, so DELIVERED
+    never comes from here.
     """
+    if financial not in KNOWN_FINANCIAL:
+        raise ValueError(f"unknown Shopify displayFinancialStatus: {financial!r}")
+    if fulfillment not in KNOWN_FULFILLMENT:
+        raise ValueError(f"unknown Shopify displayFulfillmentStatus: {fulfillment!r}")
+
     if financial == "REFUNDED":
         return "REFUNDED"
-    if financial in _CANCELLED_FINANCIAL:
+    if financial in {"VOIDED", "EXPIRED"}:
         return "CANCELLED"
     if fulfillment == "FULFILLED":
         return "SHIPPED"
-    if financial in _PAID_FINANCIAL:
+    if financial in {"PAID", "PARTIALLY_REFUNDED"}:
         return "PAID"
-    return "UNPAID"
+    if financial in {"PENDING", "AUTHORIZED", "PARTIALLY_PAID"}:
+        return "UNPAID"
+    raise AssertionError(f"unreachable: {financial!r}")  # every KNOWN_FINANCIAL value is handled above
 
 
 def to_cents(amount: str) -> int:

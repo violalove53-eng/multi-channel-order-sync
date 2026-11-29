@@ -7,7 +7,9 @@ Run from the project root:
 import unittest
 from datetime import datetime, timezone
 
-from connectors.shopify_mapping import map_shopify_order, map_status, to_cents
+from connectors.shopify_mapping import (
+    KNOWN_FINANCIAL, KNOWN_FULFILLMENT, map_shopify_order, map_status, to_cents,
+)
 from core.models import RawOrder
 
 
@@ -57,8 +59,33 @@ class MapStatusTests(unittest.TestCase):
         self.assertEqual(map_status("VOIDED", "UNFULFILLED"), "CANCELLED")
         self.assertEqual(map_status("EXPIRED", "UNFULFILLED"), "CANCELLED")
 
-    def test_missing_fields_default_to_unpaid(self):
-        self.assertEqual(map_status(None, None), "UNPAID")
+    def test_partially_paid_is_unpaid(self):
+        self.assertEqual(map_status("PARTIALLY_PAID", "UNFULFILLED"), "UNPAID")
+
+    def test_every_known_pair_maps_to_a_canonical_status(self):
+        canonical = {"UNPAID", "PAID", "SHIPPED", "DELIVERED", "CANCELLED", "REFUNDED"}
+        for financial in KNOWN_FINANCIAL:
+            for fulfillment in KNOWN_FULFILLMENT:
+                with self.subTest(financial=financial, fulfillment=fulfillment):
+                    self.assertIn(map_status(financial, fulfillment), canonical)
+
+    def test_unknown_financial_status_raises(self):
+        with self.assertRaisesRegex(ValueError, "displayFinancialStatus.*'SOMETHING_NEW'"):
+            map_status("SOMETHING_NEW", "UNFULFILLED")
+
+    def test_unknown_fulfillment_status_raises(self):
+        with self.assertRaisesRegex(ValueError, "displayFulfillmentStatus.*'SOMETHING_NEW'"):
+            map_status("PAID", "SOMETHING_NEW")
+
+    def test_missing_status_raises(self):
+        with self.assertRaises(ValueError):
+            map_status(None, "UNFULFILLED")
+        with self.assertRaises(ValueError):
+            map_status("PAID", None)
+
+    def test_status_is_case_sensitive(self):
+        with self.assertRaises(ValueError):
+            map_status("paid", "UNFULFILLED")
 
 
 class ToCentsTests(unittest.TestCase):
@@ -96,6 +123,10 @@ class MapShopifyOrderTests(unittest.TestCase):
         self.assertIsNone(order.paid_at)
         self.assertIsNone(order.shipped_at)
         self.assertIsNone(order.price_tier)
+
+    def test_unknown_status_in_order_raises(self):
+        with self.assertRaises(ValueError):
+            map_shopify_order(raw(node(displayFinancialStatus="SOMETHING_NEW")))
 
     def test_currency_comes_from_shop_money(self):
         n = node(totalPriceSet={"shopMoney": {"amount": "10.00", "currencyCode": "CAD"}})

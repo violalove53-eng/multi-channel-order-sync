@@ -191,6 +191,15 @@ class SyncShopifyTests(unittest.TestCase):
         self.assertEqual(conn.writes, 0)
         self.assertEqual(conn.rollbacks, 1)
 
+    def test_unknown_shopify_status_fails_the_run_and_keeps_watermark(self):
+        bad = order(2, T0 + timedelta(minutes=5))
+        bad.payload["displayFinancialStatus"] = "SOMETHING_NEW"
+        conn = FakeConn({"shopify": T0})
+        with self.assertRaises(ValueError):
+            sync_shopify(conn, FakeShopify([order(1, T0 + timedelta(minutes=1)), bad]))
+        self.assertEqual(conn.watermarks["shopify"], T0)
+        self.assertEqual(conn.orders, {})
+
 
 if __name__ == "__main__":
     unittest.main()
