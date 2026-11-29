@@ -4,11 +4,13 @@ Run from the project root:
     python3 -m unittest -v
 """
 
+import re
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 
 from connectors.shopify_mapping import (
-    KNOWN_FINANCIAL, KNOWN_FULFILLMENT, map_shopify_order, map_status, to_cents,
+    FULFILLMENT_PROGRESS, PAYMENT_PROGRESS, TERMINAL_BY_FINANCIAL, KNOWN_FINANCIAL, KNOWN_FULFILLMENT, map_shopify_order, map_status, to_cents,
 )
 from core.models import RawOrder
 
@@ -161,6 +163,47 @@ class MapShopifyOrderTests(unittest.TestCase):
     def test_currency_comes_from_shop_money(self):
         n = node(totalPriceSet={"shopMoney": {"amount": "10.00", "currencyCode": "CAD"}})
         self.assertEqual(map_shopify_order(raw(n)).currency, "CAD")
+
+
+class StatusMappingDocTests(unittest.TestCase):
+    """docs/status-mapping.md must say the same thing as the code."""
+
+    DOC = (Path(__file__).resolve().parent.parent / "docs" / "status-mapping.md").read_text()
+
+    def table_after(self, heading):
+        """Rows of the first markdown table after `heading`, as {first column: second column}."""
+        section = self.DOC[self.DOC.index(heading):]
+        rows = {}
+        for line in section.splitlines()[1:]:
+            if line.startswith("|"):
+                cells = [c.strip() for c in line.strip("|").split("|")]
+                if cells[0].startswith("`") and cells[0] != "`displayFinancialStatus`" \
+                        and cells[0] != "`displayFulfillmentStatus`":
+                    rows[cells[0].strip("`")] = cells[1].strip("`")
+            elif rows:
+                break
+        return rows
+
+    def test_lookup_tables_match_the_code(self):
+        self.assertEqual(self.table_after("**Step 1: `TERMINAL_BY_FINANCIAL`**"), TERMINAL_BY_FINANCIAL)
+        self.assertEqual(self.table_after("**Step 2: `PAYMENT_PROGRESS`**"), PAYMENT_PROGRESS)
+        doc_fulfillment = self.table_after("**Step 2: `FULFILLMENT_PROGRESS`**")
+        self.assertEqual(
+            {k: (None if v == "not shipped" else v) for k, v in doc_fulfillment.items()},
+            FULFILLMENT_PROGRESS,
+        )
+
+    def test_examples_match_the_code(self):
+        section = self.DOC[self.DOC.index("## Examples"):self.DOC.index("## Lookup Tables")]
+        examples = re.findall(r"^\| `(\w+)` \| `(\w+)` \| `(\w+)` \|", section, re.MULTILINE)
+        self.assertEqual(len(examples), 6)
+        for financial, fulfillment, expected in examples:
+            with self.subTest(financial=financial, fulfillment=fulfillment):
+                if expected == "ValueError":
+                    with self.assertRaises(ValueError):
+                        map_status(financial, fulfillment)
+                else:
+                    self.assertEqual(map_status(financial, fulfillment), expected)
 
 
 if __name__ == "__main__":

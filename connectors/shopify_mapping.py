@@ -18,6 +18,7 @@ from core.models import CanonicalOrder, RawOrder
 # We need one status out of six: UNPAID, PAID, SHIPPED, DELIVERED, CANCELLED, REFUNDED.
 # The three tables below say what each Shopify value means for us, and
 # map_status() reads them in two steps (see its docstring).
+# Flowchart and examples: docs/status-mapping.md
 
 
 # Step 1 table: payment statuses that mean the order is over.
