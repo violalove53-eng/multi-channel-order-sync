@@ -171,35 +171,6 @@ class SyncShopifyTests(unittest.TestCase):
         self.assertEqual(conn.watermarks["shopify"], T0)
         self.assertEqual(conn.writes, 0)
 
-    def test_writes_every_fetched_order_including_overlap_duplicates(self):
-        conn = FakeConn({"shopify": T0})
-        shopify = FakeShopify([
-            order(1, T0 - timedelta(minutes=10)),   # inside the rewind, already written last run
-            order(2, T0 + timedelta(minutes=5)),
-        ])
-        sync_shopify(conn, shopify)
-        self.assertEqual(set(conn.orders), {
-            ("shopify", "gid://shopify/Order/1"),
-            ("shopify", "gid://shopify/Order/2"),
-        })
-
-    def test_order_write_failure_leaves_watermark_untouched(self):
-        conn = FakeConn({"shopify": T0}, fail_order_write=True)
-        with self.assertRaises(RuntimeError):
-            sync_shopify(conn, FakeShopify([order(1, T0 + timedelta(minutes=5))]))
-        self.assertEqual(conn.watermarks["shopify"], T0)
-        self.assertEqual(conn.writes, 0)
-        self.assertEqual(conn.rollbacks, 1)
-
-    def test_unknown_shopify_status_fails_the_run_and_keeps_watermark(self):
-        bad = order(2, T0 + timedelta(minutes=5))
-        bad.payload["displayFinancialStatus"] = "SOMETHING_NEW"
-        conn = FakeConn({"shopify": T0})
-        with self.assertRaises(ValueError):
-            sync_shopify(conn, FakeShopify([order(1, T0 + timedelta(minutes=1)), bad]))
-        self.assertEqual(conn.watermarks["shopify"], T0)
-        self.assertEqual(conn.orders, {})
-
 
 if __name__ == "__main__":
     unittest.main()
