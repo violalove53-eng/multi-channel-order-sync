@@ -83,12 +83,17 @@ class MapStatusTests(unittest.TestCase):
             return "UNPAID"
 
         self.assertEqual(len(KNOWN_FINANCIAL), 8)
-        self.assertEqual(len(KNOWN_FULFILLMENT), 10)
+        self.assertEqual(len(KNOWN_FULFILLMENT), 11)
         for financial in KNOWN_FINANCIAL:
-            for fulfillment in KNOWN_FULFILLMENT:
+            for fulfillment in KNOWN_FULFILLMENT - {"FULFILLMENT_NOT_REQUIRED"}:  # added after the rewrite
                 with self.subTest(financial=financial, fulfillment=fulfillment):
                     self.assertEqual(map_status(financial, fulfillment),
                                      old_map_status(financial, fulfillment))
+
+    def test_nothing_to_ship_lets_payment_decide(self):
+        self.assertEqual(map_status("PAID", "FULFILLMENT_NOT_REQUIRED"), "PAID")
+        self.assertEqual(map_status("PENDING", "FULFILLMENT_NOT_REQUIRED"), "UNPAID")
+        self.assertEqual(map_status("REFUNDED", "FULFILLMENT_NOT_REQUIRED"), "REFUNDED")
 
     def test_unpaid_but_fulfilled_is_shipped(self):
         # Shipping got further than payment, so the further one wins
