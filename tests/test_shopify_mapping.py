@@ -69,6 +69,31 @@ class MapStatusTests(unittest.TestCase):
                 with self.subTest(financial=financial, fulfillment=fulfillment):
                     self.assertIn(map_status(financial, fulfillment), canonical)
 
+    def test_two_step_version_gives_the_same_result_as_the_old_if_chain(self):
+        # The if-chain map_status used before the two-step rewrite, kept here as the reference.
+        def old_map_status(financial, fulfillment):
+            if financial == "REFUNDED":
+                return "REFUNDED"
+            if financial in {"VOIDED", "EXPIRED"}:
+                return "CANCELLED"
+            if fulfillment == "FULFILLED":
+                return "SHIPPED"
+            if financial in {"PAID", "PARTIALLY_REFUNDED"}:
+                return "PAID"
+            return "UNPAID"
+
+        self.assertEqual(len(KNOWN_FINANCIAL), 8)
+        self.assertEqual(len(KNOWN_FULFILLMENT), 10)
+        for financial in KNOWN_FINANCIAL:
+            for fulfillment in KNOWN_FULFILLMENT:
+                with self.subTest(financial=financial, fulfillment=fulfillment):
+                    self.assertEqual(map_status(financial, fulfillment),
+                                     old_map_status(financial, fulfillment))
+
+    def test_unpaid_but_fulfilled_is_shipped(self):
+        # Shipping got further than payment, so the further one wins
+        self.assertEqual(map_status("PENDING", "FULFILLED"), "SHIPPED")
+
     def test_unknown_financial_status_raises(self):
         with self.assertRaisesRegex(ValueError, "displayFinancialStatus.*'SOMETHING_NEW'"):
             map_status("SOMETHING_NEW", "UNFULFILLED")

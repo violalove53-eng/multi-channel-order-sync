@@ -10,45 +10,70 @@ from decimal import Decimal
 
 from core.models import CanonicalOrder, RawOrder
 
-# Every displayFinancialStatus / displayFulfillmentStatus value we know how to map.
-# Anything else (a value Shopify adds later, a typo, a missing field) raises,
-# so it can't be silently filed as UNPAID.
-KNOWN_FINANCIAL = {
-    "PENDING", "AUTHORIZED", "PARTIALLY_PAID",   # money not fully in yet
-    "PAID", "PARTIALLY_REFUNDED",                # money in
-    "REFUNDED",
-    "VOIDED", "EXPIRED",                         # order is over
+# Step 1 table: payment statuses that mean the order is over.
+TERMINAL_BY_FINANCIAL = {
+    "REFUNDED": "REFUNDED",
+    "VOIDED": "CANCELLED",
+    "EXPIRED": "CANCELLED",
 }
-KNOWN_FULFILLMENT = {
-    "UNFULFILLED", "PARTIALLY_FULFILLED", "FULFILLED", "RESTOCKED",
-    "PENDING_FULFILLMENT", "OPEN", "IN_PROGRESS", "ON_HOLD", "SCHEDULED",
-    "REQUEST_DECLINED",
+
+# Step 2 tables: how far the payment got, and how far the shipping got.
+PAYMENT_PROGRESS = {
+    "PENDING": "UNPAID",
+    "AUTHORIZED": "UNPAID",          # card held, money not taken yet
+    "PARTIALLY_PAID": "UNPAID",      # money not all in yet
+    "PAID": "PAID",
+    "PARTIALLY_REFUNDED": "PAID",    # some money back, but the order still stands
 }
+FULFILLMENT_PROGRESS = {
+    "FULFILLED": "SHIPPED",          # only a full shipment counts as shipped
+    "PARTIALLY_FULFILLED": None,     # None = not shipped yet, so shipping adds nothing
+    "UNFULFILLED": None,
+    "RESTOCKED": None,
+    "PENDING_FULFILLMENT": None,
+    "OPEN": None,
+    "IN_PROGRESS": None,
+    "ON_HOLD": None,
+    "SCHEDULED": None,
+    "REQUEST_DECLINED": None,
+}
+
+# Every value we know how to map. Anything else (a value Shopify adds later,
+# a typo, a missing field) raises, so it can't be silently filed as UNPAID.
+KNOWN_FINANCIAL = set(TERMINAL_BY_FINANCIAL) | set(PAYMENT_PROGRESS)
+KNOWN_FULFILLMENT = set(FULFILLMENT_PROGRESS)
+
+# Order of the forward statuses: a later one means the order got further.
+FORWARD_ORDER = ["UNPAID", "PAID", "SHIPPED", "DELIVERED"]
 
 
 def map_status(financial: str | None, fulfillment: str | None) -> str:
-    """Collapse Shopify's two status fields into the canonical status enum.
+    """Turn Shopify's two status fields into one canonical status.
 
-    Raises ValueError for any value not in KNOWN_FINANCIAL / KNOWN_FULFILLMENT,
-    including None. Shopify's order node doesn't report delivery, so DELIVERED
-    never comes from here.
+    Think of it as two simple questions:
+      1. Is the order over (refunded or cancelled)? If so, that's the answer.
+      2. Otherwise: how far did the payment get, how far did the shipping get?
+         Take whichever got further.
+
+    Raises ValueError for any value it doesn't know, including None.
+    Shopify's order node doesn't report delivery, so DELIVERED never comes from here.
     """
+    # Refuse anything we don't recognise
     if financial not in KNOWN_FINANCIAL:
         raise ValueError(f"unknown Shopify displayFinancialStatus: {financial!r}")
     if fulfillment not in KNOWN_FULFILLMENT:
         raise ValueError(f"unknown Shopify displayFulfillmentStatus: {fulfillment!r}")
 
-    if financial == "REFUNDED":
-        return "REFUNDED"
-    if financial in {"VOIDED", "EXPIRED"}:
-        return "CANCELLED"
-    if fulfillment == "FULFILLED":
-        return "SHIPPED"
-    if financial in {"PAID", "PARTIALLY_REFUNDED"}:
-        return "PAID"
-    if financial in {"PENDING", "AUTHORIZED", "PARTIALLY_PAID"}:
-        return "UNPAID"
-    raise AssertionError(f"unreachable: {financial!r}")  # every KNOWN_FINANCIAL value is handled above
+    # Question 1: is the order over?
+    if financial in TERMINAL_BY_FINANCIAL:
+        return TERMINAL_BY_FINANCIAL[financial]
+
+    # Question 2: how far did payment and shipping each get? Take the further one.
+    payment = PAYMENT_PROGRESS[financial]          # "UNPAID" or "PAID"
+    shipping = FULFILLMENT_PROGRESS[fulfillment]   # "SHIPPED" or None
+    if shipping is None:                           # nothing shipped yet, so payment decides
+        return payment
+    return max(payment, shipping, key=FORWARD_ORDER.index)
 
 
 def to_cents(amount: str) -> int:
