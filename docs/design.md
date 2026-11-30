@@ -45,7 +45,7 @@ Shopify API ─► Connector(Shopify) ─┘                                    
 | `source` | `tiktok` / `shopify` |
 | `source_order_id` | Original order ID on the platform |
 | `buyer_name` | Buyer nickname |
-| `status` | Unified enum: `UNPAID / PAID / SHIPPED / DELIVERED / CANCELLED / REFUNDED`; each platform's status terms map into it |
+| `status` | Unified enum: `UNPAID / PAID / SHIPPED / DELIVERED / CANCELLED / REFUNDED`; each platform's status terms map into it (Shopify: see [status-mapping.md](status-mapping.md)) |
 | `total_amount` | Stored in cents (integer) to avoid decimal precision issues |
 | `currency` | USD |
 | `price_tier` | Price tier (4.99 / 6.99 / …), specific to TikTok's price-link model; the original tier is preserved |

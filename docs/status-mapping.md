@@ -1,0 +1,82 @@
+# Shopify Status Mapping
+
+How `map_status()` in [`connectors/shopify_mapping.py`](../connectors/shopify_mapping.py) turns a Shopify order's two status fields into one canonical status.
+
+Shopify gives every order two separate fields:
+
+- `displayFinancialStatus`: where the money is (paid, refunded, ...)
+- `displayFulfillmentStatus`: where the goods are (shipped or not)
+
+The unified model needs one status: `UNPAID`, `PAID`, `SHIPPED`, `DELIVERED`, `CANCELLED` or `REFUNDED`.
+
+## Flowchart
+
+```mermaid
+flowchart TD
+    A["Shopify order<br/>displayFinancialStatus + displayFulfillmentStatus"] --> B{"Step 0<br/>Are both values known?"}
+    B -- "No (new value, typo, missing)" --> ERR["Raise ValueError<br/>the sync run fails, the watermark stays put"]
+    B -- Yes --> C{"Step 1<br/>Is the order over?<br/>financial is REFUNDED, VOIDED or EXPIRED"}
+    C -- "REFUNDED" --> REF["REFUNDED"]
+    C -- "VOIDED / EXPIRED" --> CAN["CANCELLED"]
+    C -- No --> D["Step 2<br/>payment = PAYMENT_PROGRESS[financial]: UNPAID or PAID<br/>shipping = FULFILLMENT_PROGRESS[fulfillment]: SHIPPED or None"]
+    D --> E{"Has anything shipped?<br/>shipping is None?"}
+    E -- "None: not shipped yet" --> PAY["Return payment<br/>UNPAID or PAID"]
+    E -- "SHIPPED" --> FAR["Return the further of payment and shipping<br/>by FORWARD_ORDER: UNPAID → PAID → SHIPPED → DELIVERED<br/>which is SHIPPED"]
+```
+
+Step 1 comes first because a finished order stays finished: a refunded order may well have been shipped earlier, and it should still read `REFUNDED`, not `SHIPPED`.
+
+Shopify's order data doesn't say when goods arrive, so `DELIVERED` never comes from Shopify.
+
+## Examples
+
+| `displayFinancialStatus` | `displayFulfillmentStatus` | Result | Why |
+|---|---|---|---|
+| `PAID` | `UNFULFILLED` | `PAID` | Not over; nothing shipped, so payment decides |
+| `PAID` | `FULFILLED` | `SHIPPED` | Not over; shipping got further than payment |
+| `PENDING` | `FULFILLED` | `SHIPPED` | Shipped before it was paid (e.g. cash on delivery) |
+| `REFUNDED` | `FULFILLED` | `REFUNDED` | Step 1: the order is over, shipping doesn't matter |
+| `PAID` | `FULFILLMENT_NOT_REQUIRED` | `PAID` | Nothing to ship (e.g. a digital product), payment decides |
+| `PAID` | `SOMETHING_NEW` | `ValueError` | Step 0: unknown value |
+
+## Lookup Tables
+
+**Step 1: `TERMINAL_BY_FINANCIAL`**: the order is over.
+
+| `displayFinancialStatus` | Result | Meaning |
+|---|---|---|
+| `REFUNDED` | `REFUNDED` | All the money went back to the buyer |
+| `VOIDED` | `CANCELLED` | A held card payment was released, money was never taken |
+| `EXPIRED` | `CANCELLED` | A held card payment wasn't taken before the deadline |
+
+**Step 2: `PAYMENT_PROGRESS`**: how far the payment got.
+
+| `displayFinancialStatus` | Result | Meaning |
+|---|---|---|
+| `PENDING` | `UNPAID` | Payment still processing, or a manual method like bank transfer |
+| `AUTHORIZED` | `UNPAID` | Card checked and held, but the money hasn't been taken yet |
+| `PARTIALLY_PAID` | `UNPAID` | Less than the full amount was taken |
+| `PAID` | `PAID` | The money was taken, or the order was marked as paid |
+| `PARTIALLY_REFUNDED` | `PAID` | Some money went back, but the order still stands |
+
+**Step 2: `FULFILLMENT_PROGRESS`**: how far the shipping got. Only a complete shipment counts.
+
+| `displayFulfillmentStatus` | Result | Meaning |
+|---|---|---|
+| `FULFILLED` | `SHIPPED` | Every item has been fulfilled |
+| `PARTIALLY_FULFILLED` | not shipped | Some items fulfilled, not all |
+| `UNFULFILLED` | not shipped | No items fulfilled yet |
+| `FULFILLMENT_NOT_REQUIRED` | not shipped | Nothing to ship, e.g. a digital product |
+| `IN_PROGRESS` | not shipped | Sent to the fulfillment service or marked in progress |
+| `ON_HOLD` | not shipped | The unfulfilled items are on hold |
+| `SCHEDULED` | not shipped | The unfulfilled items are scheduled to ship later |
+| `REQUEST_DECLINED` | not shipped | The fulfillment service turned down some items |
+| `OPEN` | not shipped | Older value, replaced by `UNFULFILLED` |
+| `PENDING_FULFILLMENT` | not shipped | Older value, replaced by `IN_PROGRESS` |
+| `RESTOCKED` | not shipped | Older value, replaced by `UNFULFILLED` |
+
+"Not shipped" is `None` in the code: shipping adds nothing, so the payment decides.
+
+## Adding a New Shopify Value
+
+Any value not in these tables raises `ValueError`, so a new Shopify value can't be silently filed as `UNPAID`. To support one, add a line to the right table in `connectors/shopify_mapping.py`, then update this page.
