@@ -14,8 +14,8 @@
 
 | ID | Date Found | Issue | Severity | Status | Fix Commit | Notes |
 |---|---|---|---|---|---|---|
-| SEC-001 | 2026-11-22 | Watermark can get stuck permanently: with no pagination, more than 50 orders inside the 15-minute overlap window return the same page every run | High | Open | | `connectors/shopify_connector.py:17`, `:97`, `:109`; 80 orders over 5 runs: only 50 seen, watermark stuck at `00:00:49` |
-| SEC-002 | 2026-11-22 | Full sync silently drops orders: only the oldest 50 are returned, with no warning | High | Open | | `connectors/shopify_connector.py:17`, `:109`; 120 orders: got #0–#49, newest is #119 |
+| SEC-001 | 2026-11-22 | Watermark can get stuck permanently: with no pagination, more than 50 orders inside the 15-minute overlap window return the same page every run | High | In Progress | | `connectors/shopify_connector.py:17`, `:97`, `:109`; 80 orders over 5 runs: only 50 seen, watermark stuck at `00:00:49`; fixed by cursor pagination on branch `shopify-pagination`, mark Fixed with the merge commit |
+| SEC-002 | 2026-11-22 | Full sync silently drops orders: only the oldest 50 are returned, with no warning | High | In Progress | | `connectors/shopify_connector.py:17`, `:109`; 120 orders: got #0–#49, newest is #119; fixed by cursor pagination on branch `shopify-pagination`, mark Fixed with the merge commit |
 | SEC-003 | 2026-11-22 | Access token can leak on redirect: `urllib` forwards `X-Shopify-Access-Token` to a different host | Medium | Open | | `connectors/shopify_connector.py:98–104`; security issue; only triggers if the configured domain redirects (e.g. a custom domain) |
 | SEC-004 | 2026-11-22 | Cancelled orders can't be mapped reliably: the query omits `cancelledAt`, `processedAt` and `fulfillments` | Medium | Open | | `connectors/shopify_connector.py:20–33`; affects `status`, `paid_at`, `shipped_at`; missing fields confirmed, mapping impact not tested on live data |
 | SEC-005 | 2026-11-22 | Orders with more than 20 line items are truncated, so `raw_payload` is not fully verbatim | Medium | Open | | `connectors/shopify_connector.py:28`; hard cap, `pageInfo` not requested |
