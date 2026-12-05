@@ -4,6 +4,7 @@ import json
 import os
 import urllib.parse
 import urllib.request
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 from core.connector import OrderConnector
@@ -39,6 +40,39 @@ query ShopifyOrders($first: Int!, $queryStr: String, $after: String) {
  } 
 }
 """
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect from Shopify.
+
+    urllib's default handler follows a redirect and copies our headers onto the
+    new request, X-Shopify-Access-Token included, even when the new URL is on a
+    different host (SEC-003). The Admin API never needs a redirect: a POST that
+    gets redirected comes back as a GET with no body, so it couldn't work anyway.
+    Stopping here means the token and the client secret only ever go to
+    SHOPIFY_STORE_DOMAIN.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from_host = urlsplit(req.full_url).hostname
+        to_host = urlsplit(newurl).hostname
+        raise RuntimeError(
+            f"Shopify request to {from_host} was redirected ({code}) to {to_host}; "
+            "not following it, so credentials aren't sent there. "
+            "Set SHOPIFY_STORE_DOMAIN to your store's *.myshopify.com domain."
+        )
+
+
+def _build_opener(*handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(*handlers, _RefuseRedirect())
+
+
+# Every request in this module goes through this opener, never plain urlopen
+_OPENER = _build_opener()
+
+
+def _urlopen(req: urllib.request.Request, timeout: float):
+    return _OPENER.open(req, timeout=timeout)
+
 
 def _load_dotenv(path: str = ".env") -> None:
     try:
@@ -83,7 +117,7 @@ class ShopifyConnector(OrderConnector):
             data=body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             method="POST")
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _urlopen(req, timeout=30) as resp:
             data = json.load(resp)
         print("granted scopes:", data.get("scope"))  # For tonight's acceptance check: must include read_orders; delete this line once it works
         return data["access_token"]
@@ -106,7 +140,7 @@ class ShopifyConnector(OrderConnector):
                 headers={"Content-Type": "application/json",
                          "X-Shopify-Access-Token": token},
                 method="POST")
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with _urlopen(req, timeout=60) as resp:
                 data = json.load(resp)
             if "errors" in data:
                 raise RuntimeError(f"Shopify GraphQL errors: {data['errors']}")
