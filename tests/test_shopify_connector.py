@@ -17,7 +17,12 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
-from connectors.shopify_connector import ShopifyConnector, _load_dotenv
+from connectors.shopify_connector import (
+    FULFILLMENTS_LIMIT,
+    TRACKING_LIMIT,
+    ShopifyConnector,
+    _load_dotenv,
+)
 from core.models import RawOrder
 
 URLOPEN = "connectors.shopify_connector.urllib.request.urlopen"
@@ -190,6 +195,17 @@ class FetchOrdersTest(unittest.TestCase):
         self.assertIsNone(first["variables"]["after"])
         self.assertEqual(second["variables"]["after"], "cursor-abc")
         self.assertIn("pageInfo", first["query"])
+
+    def test_query_asks_for_cancel_payment_and_shipping_fields(self):
+        # SEC-004
+        _, requests = self.fetch(token_response(), orders_response(order_node(1)))
+
+        body = json.loads(requests[1].data)
+        for field in ("cancelledAt", "processedAt", "fulfillments", "trackingInfo",
+                      "company", "number"):
+            self.assertIn(field, body["query"])
+        self.assertEqual(body["variables"]["fulfillments"], FULFILLMENTS_LIMIT)
+        self.assertEqual(body["variables"]["tracking"], TRACKING_LIMIT)
 
     def test_requests_one_token_per_fetch(self):
         _, requests = self.fetch(

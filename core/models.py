@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -26,3 +26,6 @@ class CanonicalOrder:
     price_tier: Decimal | None = None
     paid_at: datetime | None = None
     shipped_at: datetime | None = None
+    cancelled_at: datetime | None = None
+    # One dict per tracking number: {"carrier", "number", "url", "shipped_at"}
+    tracking: list[dict[str, Any]] = field(default_factory=list)
