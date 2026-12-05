@@ -49,7 +49,9 @@ Shopify API ─► Connector(Shopify) ─┘                                    
 | `total_amount` | Stored in cents (integer) to avoid decimal precision issues |
 | `currency` | USD |
 | `price_tier` | Price tier (4.99 / 6.99 / …), specific to TikTok's price-link model; the original tier is preserved |
-| `created_at / paid_at / shipped_at` | Timestamps, all UTC |
+| `created_at / paid_at / shipped_at` | Timestamps, all UTC. Shopify: `paid_at` is `processedAt` once the payment status says the money was taken (for an order paid later, e.g. bank transfer, this is earlier than the real payment); `shipped_at` is when the last successful fulfillment was created, set only once every item has shipped |
+| `cancelled_at` | When the order was cancelled, UTC; empty if it wasn't. A cancelled order's status is `CANCELLED` unless it was fully refunded |
+| `tracking` | JSON list, one entry per tracking number: `carrier`, `number`, `url`, `shipped_at`. Kept for partly shipped orders too. A list, not two columns, because one order can ship in several parcels |
 | `raw_payload` | Original platform data as JSON, kept for reference |
 
 Unique key: `(source, source_order_id)`.

@@ -1,11 +1,13 @@
 # Shopify Status Mapping
 
-How `map_status()` in [`connectors/shopify_mapping.py`](../connectors/shopify_mapping.py) turns a Shopify order's two status fields into one canonical status.
+How `map_status()` in [`connectors/shopify_mapping.py`](../connectors/shopify_mapping.py) turns a Shopify order's status fields into one canonical status.
 
-Shopify gives every order two separate fields:
+Shopify gives every order two separate status fields:
 
 - `displayFinancialStatus`: where the money is (paid, refunded, ...)
 - `displayFulfillmentStatus`: where the goods are (shipped or not)
+
+plus `cancelledAt`, which is set once the order has been cancelled (`map_status(..., cancelled=True)`).
 
 The unified model needs one status: `UNPAID`, `PAID`, `SHIPPED`, `DELIVERED`, `CANCELLED` or `REFUNDED`.
 
@@ -18,13 +20,17 @@ flowchart TD
     B -- Yes --> C{"Step 1<br/>Is the order over?<br/>financial is REFUNDED, VOIDED or EXPIRED"}
     C -- "REFUNDED" --> REF["REFUNDED"]
     C -- "VOIDED / EXPIRED" --> CAN["CANCELLED"]
-    C -- No --> D["Step 2<br/>payment = PAYMENT_PROGRESS[financial]: UNPAID or PAID<br/>shipping = FULFILLMENT_PROGRESS[fulfillment]: SHIPPED or None"]
+    C -- No --> C2{"Step 1b<br/>Was the order cancelled?<br/>cancelledAt is set"}
+    C2 -- Yes --> CAN
+    C2 -- No --> D["Step 2<br/>payment = PAYMENT_PROGRESS[financial]: UNPAID or PAID<br/>shipping = FULFILLMENT_PROGRESS[fulfillment]: SHIPPED or None"]
     D --> E{"Has anything shipped?<br/>shipping is None?"}
     E -- "None: not shipped yet" --> PAY["Return payment<br/>UNPAID or PAID"]
     E -- "SHIPPED" --> FAR["Return the further of payment and shipping<br/>by FORWARD_ORDER: UNPAID → PAID → SHIPPED → DELIVERED<br/>which is SHIPPED"]
 ```
 
 Step 1 comes first because a finished order stays finished: a refunded order may well have been shipped earlier, and it should still read `REFUNDED`, not `SHIPPED`.
+
+Step 1b covers an order that was cancelled while its payment status still says it was paid, for example before the refund has gone through. The payment status is checked first, so a cancelled and fully refunded order reads `REFUNDED`.
 
 Shopify's order data doesn't say when goods arrive, so `DELIVERED` never comes from Shopify.
 
@@ -38,6 +44,14 @@ Shopify's order data doesn't say when goods arrive, so `DELIVERED` never comes f
 | `REFUNDED` | `FULFILLED` | `REFUNDED` | Step 1: the order is over, shipping doesn't matter |
 | `PAID` | `FULFILLMENT_NOT_REQUIRED` | `PAID` | Nothing to ship (e.g. a digital product), payment decides |
 | `PAID` | `SOMETHING_NEW` | `ValueError` | Step 0: unknown value |
+
+Cancelled orders (`cancelledAt` is set):
+
+| `displayFinancialStatus` | `displayFulfillmentStatus` | Result | Why |
+|---|---|---|---|
+| `PAID` | `UNFULFILLED` | `CANCELLED` | Step 1b: cancelled, refund not done yet |
+| `PAID` | `FULFILLED` | `CANCELLED` | Step 1b: cancelled after it shipped |
+| `REFUNDED` | `UNFULFILLED` | `REFUNDED` | Step 1: the payment status is checked first |
 
 ## Lookup Tables
 
