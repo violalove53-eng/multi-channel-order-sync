@@ -17,9 +17,9 @@ The unified model needs one status: `UNPAID`, `PAID`, `SHIPPED`, `DELIVERED`, `C
 flowchart TD
     A["Shopify order<br/>displayFinancialStatus + displayFulfillmentStatus"] --> B{"Step 0<br/>Are both values known?"}
     B -- "No (new value, typo, missing)" --> ERR["Raise ValueError<br/>the sync run fails, the watermark stays put"]
-    B -- Yes --> C{"Step 1<br/>Is the order over?<br/>financial is REFUNDED, VOIDED or EXPIRED"}
+    B -- Yes --> C{"Step 1<br/>Is the order over?<br/>financial is REFUNDED or EXPIRED"}
     C -- "REFUNDED" --> REF["REFUNDED"]
-    C -- "VOIDED / EXPIRED" --> CAN["CANCELLED"]
+    C -- "EXPIRED" --> CAN["CANCELLED"]
     C -- No --> C2{"Step 1b<br/>Was the order cancelled?<br/>cancelledAt is set"}
     C2 -- Yes --> CAN
     C2 -- No --> D["Step 2<br/>payment = PAYMENT_PROGRESS[financial]: UNPAID or PAID<br/>shipping = FULFILLMENT_PROGRESS[fulfillment]: SHIPPED or None"]
@@ -31,6 +31,8 @@ flowchart TD
 Step 1 comes first because a finished order stays finished: a refunded order may well have been shipped earlier, and it should still read `REFUNDED`, not `SHIPPED`.
 
 Step 1b covers an order that was cancelled while its payment status still says it was paid, for example before the refund has gone through. The payment status is checked first, so a cancelled and fully refunded order reads `REFUNDED`.
+
+`VOIDED` is not in Step 1. Shopify describes it as the payment's status, not the order's: an order can stay open after its payment is voided, for example when the buyer then pays by bank transfer. So a voided order reads `UNPAID` (or `SHIPPED` once it ships), and reads `CANCELLED` only when the order itself is cancelled (`cancelledAt`, Step 1b).
 
 Shopify's order data doesn't say when goods arrive, so `DELIVERED` never comes from Shopify.
 
@@ -60,7 +62,6 @@ Cancelled orders (`cancelledAt` is set):
 | `displayFinancialStatus` | Result | Meaning |
 |---|---|---|
 | `REFUNDED` | `REFUNDED` | All the money went back to the buyer |
-| `VOIDED` | `CANCELLED` | A held card payment was released, money was never taken |
 | `EXPIRED` | `CANCELLED` | A held card payment wasn't taken before the deadline |
 
 **Step 2: `PAYMENT_PROGRESS`**: how far the payment got.
@@ -69,6 +70,7 @@ Cancelled orders (`cancelledAt` is set):
 |---|---|---|
 | `PENDING` | `UNPAID` | Payment still processing, or a manual method like bank transfer |
 | `AUTHORIZED` | `UNPAID` | Card checked and held, but the money hasn't been taken yet |
+| `VOIDED` | `UNPAID` | The held card payment was released; the order may still be paid another way |
 | `PARTIALLY_PAID` | `UNPAID` | Less than the full amount was taken |
 | `PAID` | `PAID` | The money was taken, or the order was marked as paid |
 | `PARTIALLY_REFUNDED` | `PAID` | Some money went back, but the order still stands |

@@ -57,9 +57,13 @@ class MapStatusTests(unittest.TestCase):
     def test_refunded_wins_over_fulfilled(self):
         self.assertEqual(map_status("REFUNDED", "FULFILLED"), "REFUNDED")
 
-    def test_voided_and_expired_are_cancelled(self):
-        self.assertEqual(map_status("VOIDED", "UNFULFILLED"), "CANCELLED")
+    def test_expired_is_cancelled(self):
         self.assertEqual(map_status("EXPIRED", "UNFULFILLED"), "CANCELLED")
+
+    def test_voided_alone_is_not_cancelled(self):
+        # Shopify: a voided payment can leave the order open
+        self.assertEqual(map_status("VOIDED", "UNFULFILLED"), "UNPAID")
+        self.assertEqual(map_status("VOIDED", "FULFILLED"), "SHIPPED")
 
     def test_partially_paid_is_unpaid(self):
         self.assertEqual(map_status("PARTIALLY_PAID", "UNFULFILLED"), "UNPAID")
@@ -87,6 +91,8 @@ class MapStatusTests(unittest.TestCase):
         self.assertEqual(len(KNOWN_FINANCIAL), 8)
         self.assertEqual(len(KNOWN_FULFILLMENT), 11)
         for financial in KNOWN_FINANCIAL:
+            if financial == "VOIDED":
+                continue  # changed on purpose after the rewrite: VOIDED alone no longer means CANCELLED
             for fulfillment in KNOWN_FULFILLMENT - {"FULFILLMENT_NOT_REQUIRED"}:  # added after the rewrite
                 with self.subTest(financial=financial, fulfillment=fulfillment):
                     self.assertEqual(map_status(financial, fulfillment),
@@ -187,8 +193,8 @@ class NewFieldsTests(unittest.TestCase):
     def test_cancelled_after_shipping_is_cancelled(self):
         self.assertEqual(map_status("PAID", "FULFILLED", cancelled=True), "CANCELLED")
 
-    def test_voided_is_unchanged_by_cancelled(self):
-        self.assertEqual(map_status("VOIDED", "UNFULFILLED", cancelled=False), "CANCELLED")
+    def test_voided_follows_cancelled_at(self):
+        self.assertEqual(map_status("VOIDED", "UNFULFILLED", cancelled=False), "UNPAID")
         self.assertEqual(map_status("VOIDED", "UNFULFILLED", cancelled=True), "CANCELLED")
 
     def test_unknown_status_still_raises_when_cancelled(self):

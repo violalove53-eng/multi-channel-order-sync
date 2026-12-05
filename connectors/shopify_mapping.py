@@ -31,14 +31,16 @@ from core.models import CanonicalOrder, RawOrder
 # If the payment status is one of these, nothing else matters.
 TERMINAL_BY_FINANCIAL = {
     "REFUNDED": "REFUNDED",    # all the money went back to the buyer
-    "VOIDED": "CANCELLED",     # a held card payment was released, money was never taken
     "EXPIRED": "CANCELLED",    # a held card payment wasn't taken before the deadline
 }
+# VOIDED is not in this table: Shopify says a voided payment can leave the order
+# open (e.g. the buyer then pays another way), so only cancelledAt makes it CANCELLED.
 
 # Step 2 table A: how far the payment got, for orders that aren't over.
 PAYMENT_PROGRESS = {
     "PENDING": "UNPAID",              # payment still processing, or a manual method like bank transfer
     "AUTHORIZED": "UNPAID",           # card checked and held, but the money hasn't been taken yet
+    "VOIDED": "UNPAID",               # the held card payment was released; the order may still be paid another way
     "PARTIALLY_PAID": "UNPAID",       # less than the full amount was taken, so not paid yet
     "PAID": "PAID",                   # the money was taken, or the order was marked as paid
     "PARTIALLY_REFUNDED": "PAID",     # some money went back, but the order still stands
@@ -83,7 +85,7 @@ def map_status(financial: str | None, fulfillment: str | None,
          If so, return that and stop. This check comes first because a
          finished order stays finished: a refunded order may well have been
          shipped earlier, and we still want it to read REFUNDED, not SHIPPED.
-         First the payment status (REFUNDED, VOIDED, EXPIRED), then
+         First the payment status (REFUNDED, EXPIRED), then
          `cancelled` (Shopify's cancelledAt is set): a cancelled order reads
          CANCELLED even while its payment status still says PAID, e.g. before
          the refund goes through.
