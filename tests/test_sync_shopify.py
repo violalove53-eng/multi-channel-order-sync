@@ -12,7 +12,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from core.models import RawOrder
-from sync_shopify import OVERLAP, load_watermark, save_watermark, sync_shopify
+from sync.sync_shopify import OVERLAP, load_watermark, save_watermark, sync_shopify
 
 T0 = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
 
