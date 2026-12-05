@@ -13,31 +13,44 @@ from core.models import RawOrder
 API_VERSION = "2026-10"
 PAGE_SIZE = 50
 
+# Per order, how many fulfillments and tracking numbers per fulfillment to fetch.
+# A fulfillment is one shipment; most orders have one, with one tracking number.
+FULFILLMENTS_LIMIT = 5
+TRACKING_LIMIT = 3
+
 ORDERS_QUERY = """
-query ShopifyOrders($first: Int!, $queryStr: String, $after: String) {
+query ShopifyOrders($first: Int!, $queryStr: String, $after: String,
+                    $fulfillments: Int!, $tracking: Int!) {
   orders(first: $first, after: $after, query: $queryStr, sortKey: UPDATED_AT) {
     edges {
       node {
-	id
-	name
-	createdAt
-	updatedAt
-	displayFinancialStatus
-	displayFulfillmentStatus
-   	currencyCode
-	totalPriceSet {  shopMoney {  amount currencyCode  }  }
-	lineItems(first: 20) {
-	  nodes {
-	    title
-	    quantity
-	    sku
-	    originalUnitPriceSet {  shopMoney {  amount currencyCode  } }
-	}
+        id
+        name
+        createdAt
+        updatedAt
+        processedAt
+        cancelledAt
+        displayFinancialStatus
+        displayFulfillmentStatus
+        currencyCode
+        totalPriceSet { shopMoney { amount currencyCode } }
+        lineItems(first: 20) {
+          nodes {
+            title
+            quantity
+            sku
+            originalUnitPriceSet { shopMoney { amount currencyCode } }
+          }
+        }
+        fulfillments(first: $fulfillments) {
+          status
+          createdAt
+          trackingInfo(first: $tracking) { company number url }
+        }
       }
     }
-  }
     pageInfo { hasNextPage endCursor }
- } 
+  }
 }
 """
 
@@ -133,7 +146,9 @@ class ShopifyConnector(OrderConnector):
         while True:  # Keep paging until Shopify says there is no next page, so a full sync gets every order
             payload = json.dumps({"query": ORDERS_QUERY,
                                   "variables": {"first": PAGE_SIZE, "queryStr": query_str,
-                                                "after": after}}).encode()
+                                                "after": after,
+                                                "fulfillments": FULFILLMENTS_LIMIT,
+                                                "tracking": TRACKING_LIMIT}}).encode()
             req = urllib.request.Request(
                 f"https://{self.store_domain}/admin/api/{API_VERSION}/graphql.json",
                 data=payload,

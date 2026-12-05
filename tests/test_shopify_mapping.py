@@ -152,9 +152,12 @@ class MapShopifyOrderTests(unittest.TestCase):
         self.assertIs(order.raw_payload, n)
         # Not fetched by the current query
         self.assertIsNone(order.buyer_name)
+        self.assertIsNone(order.price_tier)
+        # Not in this node: not cancelled, nothing shipped, no processedAt
         self.assertIsNone(order.paid_at)
         self.assertIsNone(order.shipped_at)
-        self.assertIsNone(order.price_tier)
+        self.assertIsNone(order.cancelled_at)
+        self.assertEqual(order.tracking, [])
 
     def test_unknown_status_in_order_raises(self):
         with self.assertRaises(ValueError):
@@ -163,6 +166,79 @@ class MapShopifyOrderTests(unittest.TestCase):
     def test_currency_comes_from_shop_money(self):
         n = node(totalPriceSet={"shopMoney": {"amount": "10.00", "currencyCode": "CAD"}})
         self.assertEqual(map_shopify_order(raw(n)).currency, "CAD")
+
+
+def fulfillment(created_at, status="SUCCESS", *tracking):
+    return {"status": status, "createdAt": created_at,
+            "trackingInfo": [{"company": c, "number": n, "url": u} for c, n, u in tracking]}
+
+
+class NewFieldsTests(unittest.TestCase):
+    """SEC-004: cancelledAt, processedAt and fulfillments reach the canonical order."""
+
+    def test_cancelled_order_reads_cancelled_even_while_still_paid(self):
+        order = map_shopify_order(raw(node(cancelledAt="2026-11-21T08:00:00Z")))
+        self.assertEqual(order.status, "CANCELLED")
+        self.assertEqual(order.cancelled_at, datetime(2026, 11, 21, 8, 0, tzinfo=timezone.utc))
+
+    def test_refunded_wins_over_cancelled(self):
+        self.assertEqual(map_status("REFUNDED", "UNFULFILLED", cancelled=True), "REFUNDED")
+
+    def test_cancelled_after_shipping_is_cancelled(self):
+        self.assertEqual(map_status("PAID", "FULFILLED", cancelled=True), "CANCELLED")
+
+    def test_voided_is_unchanged_by_cancelled(self):
+        self.assertEqual(map_status("VOIDED", "UNFULFILLED", cancelled=False), "CANCELLED")
+        self.assertEqual(map_status("VOIDED", "UNFULFILLED", cancelled=True), "CANCELLED")
+
+    def test_unknown_status_still_raises_when_cancelled(self):
+        with self.assertRaises(ValueError):
+            map_status("SOMETHING_NEW", "UNFULFILLED", cancelled=True)
+
+    def test_paid_at_is_processed_at_once_money_was_taken(self):
+        when = datetime(2026, 11, 20, 14, 5, tzinfo=timezone.utc)
+        for financial in ("PAID", "PARTIALLY_REFUNDED", "REFUNDED"):
+            with self.subTest(financial=financial):
+                order = map_shopify_order(raw(node(displayFinancialStatus=financial,
+                                                   processedAt="2026-11-20T14:05:00Z")))
+                self.assertEqual(order.paid_at, when)
+
+    def test_no_paid_at_before_the_money_is_taken(self):
+        for financial in ("PENDING", "AUTHORIZED", "PARTIALLY_PAID", "VOIDED", "EXPIRED"):
+            with self.subTest(financial=financial):
+                order = map_shopify_order(raw(node(displayFinancialStatus=financial,
+                                                   processedAt="2026-11-20T14:05:00Z")))
+                self.assertIsNone(order.paid_at)
+
+    def test_shipped_at_is_the_last_successful_fulfillment(self):
+        n = node(displayFulfillmentStatus="FULFILLED", fulfillments=[
+            fulfillment("2026-11-22T10:00:00Z", "SUCCESS", ("USPS", "111", None)),
+            fulfillment("2026-11-23T09:00:00Z", "CANCELLED", ("UPS", "999", None)),
+            fulfillment("2026-11-22T18:30:00Z", "SUCCESS", ("UPS", "222", "https://ups.example/222")),
+        ])
+        order = map_shopify_order(raw(n))
+        self.assertEqual(order.status, "SHIPPED")
+        self.assertEqual(order.shipped_at, datetime(2026, 11, 22, 18, 30, tzinfo=timezone.utc))
+        self.assertEqual(order.tracking, [
+            {"carrier": "USPS", "number": "111", "url": None, "shipped_at": "2026-11-22T10:00:00Z"},
+            {"carrier": "UPS", "number": "222", "url": "https://ups.example/222",
+             "shipped_at": "2026-11-22T18:30:00Z"},
+        ])
+
+    def test_partly_shipped_keeps_tracking_but_no_shipped_at(self):
+        n = node(displayFulfillmentStatus="PARTIALLY_FULFILLED", fulfillments=[
+            fulfillment("2026-11-22T10:00:00Z", "SUCCESS", ("USPS", "111", None)),
+        ])
+        order = map_shopify_order(raw(n))
+        self.assertEqual(order.status, "PAID")
+        self.assertIsNone(order.shipped_at)
+        self.assertEqual([t["number"] for t in order.tracking], ["111"])
+
+    def test_one_shipment_with_two_tracking_numbers(self):
+        n = node(displayFulfillmentStatus="FULFILLED", fulfillments=[
+            fulfillment("2026-11-22T10:00:00Z", "SUCCESS", ("USPS", "111", None), ("USPS", "112", None)),
+        ])
+        self.assertEqual([t["number"] for t in map_shopify_order(raw(n)).tracking], ["111", "112"])
 
 
 class StatusMappingDocTests(unittest.TestCase):
@@ -194,7 +270,7 @@ class StatusMappingDocTests(unittest.TestCase):
         )
 
     def test_examples_match_the_code(self):
-        section = self.DOC[self.DOC.index("## Examples"):self.DOC.index("## Lookup Tables")]
+        section = self.DOC[self.DOC.index("## Examples"):self.DOC.index("Cancelled orders (")]
         examples = re.findall(r"^\| `(\w+)` \| `(\w+)` \| `(\w+)` \|", section, re.MULTILINE)
         self.assertEqual(len(examples), 6)
         for financial, fulfillment, expected in examples:
@@ -204,6 +280,14 @@ class StatusMappingDocTests(unittest.TestCase):
                         map_status(financial, fulfillment)
                 else:
                     self.assertEqual(map_status(financial, fulfillment), expected)
+
+    def test_cancelled_examples_match_the_code(self):
+        section = self.DOC[self.DOC.index("Cancelled orders ("):self.DOC.index("## Lookup Tables")]
+        examples = re.findall(r"^\| `(\w+)` \| `(\w+)` \| `(\w+)` \|", section, re.MULTILINE)
+        self.assertEqual(len(examples), 3)
+        for financial, fulfillment, expected in examples:
+            with self.subTest(financial=financial, fulfillment=fulfillment):
+                self.assertEqual(map_status(financial, fulfillment, cancelled=True), expected)
 
 
 if __name__ == "__main__":

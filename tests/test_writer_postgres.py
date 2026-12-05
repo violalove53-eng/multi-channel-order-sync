@@ -164,6 +164,81 @@ class WriteOrdersPostgresTests(unittest.TestCase):
         result = write_orders(self.conn, [])
         self.assertEqual((result.inserted, result.updated, result.skipped), (0, 0, 0))
 
+    # --- cancelled_at and tracking (SEC-004) ------------------------------
+
+    TRACKING = [{"carrier": "USPS", "number": "9400111", "url": None,
+                 "shipped_at": "2026-11-22T10:00:00Z"}]
+
+    def test_cancelled_at_and_tracking_are_stored(self):
+        cancelled = datetime(2026, 11, 21, 8, 0, tzinfo=timezone.utc)
+        write_orders(self.conn, [
+            order(1, status="CANCELLED", cancelled_at=cancelled),
+            order(2, status="SHIPPED", tracking=self.TRACKING),
+        ])
+        rows = {r[0]: r[1:] for r in self.conn.execute(
+            "SELECT source_order_id, cancelled_at, tracking FROM orders").fetchall()}
+        self.assertEqual(rows["gid://shopify/Order/1"], (cancelled, []))
+        self.assertEqual(rows["gid://shopify/Order/2"], (None, self.TRACKING))
+
+    def test_new_tracking_number_counts_as_an_update(self):
+        write_orders(self.conn, [order(1, status="SHIPPED")])
+        result = write_orders(self.conn, [order(1, status="SHIPPED", tracking=self.TRACKING)])
+        self.assertEqual(result.updated, 1)
+
+    def test_tracking_can_be_looked_up_by_number(self):
+        # What a later "where is this parcel?" question would run
+        write_orders(self.conn, [order(1, status="SHIPPED", tracking=self.TRACKING), order(2)])
+        found = self.conn.execute(
+            "SELECT source_order_id FROM orders WHERE tracking @> %s::jsonb",
+            ('[{"number": "9400111"}]',),
+        ).fetchall()
+        self.assertEqual(found, [("gid://shopify/Order/1",)])
+
+
+@unittest.skipUnless(psycopg and DSN, "set ORDER_SYNC_TEST_DSN (and install psycopg) to run")
+class SchemaUpgradeTests(unittest.TestCase):
+    """Re-running db/schema.sql must bring an older orders table up to date."""
+
+    OLD_ORDERS = """
+        CREATE TABLE orders (
+            id BIGSERIAL PRIMARY KEY, source TEXT NOT NULL, source_order_id TEXT NOT NULL,
+            buyer_name TEXT, status TEXT NOT NULL, total_amount BIGINT NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD', price_tier NUMERIC(10, 2),
+            created_at TIMESTAMPTZ NOT NULL, paid_at TIMESTAMPTZ, shipped_at TIMESTAMPTZ,
+            raw_payload JSONB NOT NULL,
+            first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            UNIQUE (source, source_order_id))
+    """
+
+    def setUp(self):
+        self.schema = f"test_{uuid.uuid4().hex[:12]}"
+        self.conn = psycopg.connect(DSN)
+        self.conn.execute(f"CREATE SCHEMA {self.schema}")
+        self.conn.execute(f"SET search_path TO {self.schema}")
+        self.conn.execute(self.OLD_ORDERS)
+        self.conn.execute(
+            "INSERT INTO orders (source, source_order_id, status, total_amount, created_at,"
+            " raw_payload) VALUES ('shopify', 'old-1', 'PAID', 100, now(), '{}')")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.rollback()
+        self.conn.execute(f"DROP SCHEMA {self.schema} CASCADE")
+        self.conn.commit()
+        self.conn.close()
+
+    def test_rerunning_schema_adds_the_new_columns(self):
+        self.conn.execute(SCHEMA_SQL)
+        self.conn.execute(SCHEMA_SQL)  # and running it again is still fine
+        self.conn.commit()
+        row = self.conn.execute(
+            "SELECT cancelled_at, tracking FROM orders WHERE source_order_id = 'old-1'"
+        ).fetchone()
+        self.assertEqual(row, (None, []))
+        result = write_orders(self.conn, [order(1, tracking=[{"number": "X"}])])
+        self.assertEqual(result.inserted, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
