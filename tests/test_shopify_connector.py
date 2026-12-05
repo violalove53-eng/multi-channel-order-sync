@@ -11,16 +11,25 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
-from connectors.shopify_connector import ShopifyConnector, _load_dotenv
+from connectors.shopify_connector import (
+    _OPENER,
+    ShopifyConnector,
+    _build_opener,
+    _load_dotenv,
+    _RefuseRedirect,
+)
 from core.models import RawOrder
 
-URLOPEN = "connectors.shopify_connector.urllib.request.urlopen"
+URLOPEN = "connectors.shopify_connector._urlopen"
 
 
 def fake_response(body: dict) -> io.BytesIO:
@@ -200,6 +209,87 @@ class FetchOrdersTest(unittest.TestCase):
 
         token_requests = [r for r in requests if r.full_url.endswith("/oauth/access_token")]
         self.assertEqual(len(token_requests), 1)
+
+
+class RedirectTest(unittest.TestCase):
+    """SEC-003: the access token must never follow a redirect to another host.
+
+    Two throwaway HTTP servers on this machine, no internet: "store" answers
+    every request with a 302 to "elsewhere", and "elsewhere" records the
+    headers it receives.
+    """
+
+    def setUp(self):
+        self.received = []  # headers that reached "elsewhere"
+        received = self.received
+
+        class Elsewhere(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(dict(self.headers))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        self.elsewhere = self.start(Elsewhere)
+        # Same machine, different host name: urllib treats it as another host
+        target = f"http://localhost:{self.elsewhere.server_port}/stolen"
+
+        class Store(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.store = self.start(Store)
+        self.store_url = f"http://127.0.0.1:{self.store.server_port}/admin/api/graphql.json"
+
+    def start(self, handler):
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def request(self):
+        return urllib.request.Request(
+            self.store_url,
+            data=b"{}",
+            headers={"Content-Type": "application/json",
+                     "X-Shopify-Access-Token": "secret-token"},
+            method="POST",
+        )
+
+    def test_plain_urllib_forwards_the_token(self):
+        # The bug, shown with urllib's default redirect handling
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener.open(self.request(), timeout=5).close()
+
+        self.assertEqual(len(self.received), 1)
+        self.assertEqual(self.received[0].get("X-Shopify-Access-Token"), "secret-token")
+
+    def test_connector_opener_refuses_the_redirect(self):
+        # Same handlers as _OPENER, minus any proxy from the environment
+        opener = _build_opener(urllib.request.ProxyHandler({}))
+
+        with self.assertRaisesRegex(RuntimeError, "redirected.*localhost"):
+            opener.open(self.request(), timeout=5)
+
+        self.assertEqual(self.received, [])
+
+    def test_module_opener_uses_the_refusing_handler(self):
+        handlers = _OPENER.handlers
+        self.assertTrue(any(isinstance(h, _RefuseRedirect) for h in handlers))
+        self.assertFalse(
+            any(type(h) is urllib.request.HTTPRedirectHandler for h in handlers)
+        )
 
 
 if __name__ == "__main__":
