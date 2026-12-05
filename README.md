@@ -35,6 +35,7 @@ _(to be filled in after the first full sync)_
 ```
 connectors/   one connector per source (tiktok_csv, shopify_api)
 core/         normalize, idempotent writer, watermark store
+sync/         one sync job per source (sync_shopify: watermark -> fetch -> map -> write)
 db/           schema.sql
 docs/         design.md — full design notes
 sample_data/  fake sample exports (real exports are gitignored, they contain buyer PII)
