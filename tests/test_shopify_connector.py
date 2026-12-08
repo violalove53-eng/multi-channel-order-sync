@@ -22,6 +22,10 @@ from unittest.mock import patch
 
 from connectors.shopify_connector import (
     _OPENER,
+    FULFILLMENTS_LIMIT,
+    LINE_ITEMS_LIMIT,
+    PAGE_SIZE,
+    TRACKING_LIMIT,
     ShopifyConnector,
     _build_opener,
     _load_dotenv,
@@ -199,6 +203,52 @@ class FetchOrdersTest(unittest.TestCase):
         self.assertIsNone(first["variables"]["after"])
         self.assertEqual(second["variables"]["after"], "cursor-abc")
         self.assertIn("pageInfo", first["query"])
+
+    def test_query_asks_for_cancel_payment_and_shipping_fields(self):
+        # SEC-004
+        _, requests = self.fetch(token_response(), orders_response(order_node(1)))
+
+        body = json.loads(requests[1].data)
+        for field in ("cancelledAt", "processedAt", "fulfillments", "trackingInfo",
+                      "company", "number"):
+            self.assertIn(field, body["query"])
+        self.assertEqual(body["variables"]["fulfillments"], FULFILLMENTS_LIMIT)
+        self.assertEqual(body["variables"]["tracking"], TRACKING_LIMIT)
+
+    # --- SEC-005: line items ---
+
+    def test_query_asks_for_line_item_limit_and_page_info(self):
+        _, requests = self.fetch(token_response(), orders_response(order_node(1)))
+
+        body = json.loads(requests[1].data)
+        self.assertEqual(body["variables"]["lineItems"], LINE_ITEMS_LIMIT)
+        self.assertGreater(LINE_ITEMS_LIMIT, 20)
+        self.assertIn("lineItems(first: $lineItems)", body["query"])
+        self.assertIn("pageInfo { hasNextPage }", body["query"])
+
+    def test_estimated_query_cost_stays_under_shopify_limit(self):
+        # Same arithmetic as the comment above PAGE_SIZE. Guards against raising
+        # a limit without lowering PAGE_SIZE; Shopify refuses anything over 1,000.
+        line_items = 2 + LINE_ITEMS_LIMIT * 3 + 1          # item + price + money, plus pageInfo
+        fulfillments = FULFILLMENTS_LIMIT * (1 + TRACKING_LIMIT)
+        per_order = 1 + 2 + line_items + fulfillments
+        self.assertLessEqual(2 + PAGE_SIZE * per_order + 1, 1000)
+
+    def test_order_with_more_line_items_than_the_limit_fails_loudly(self):
+        cut_off = order_node(1)
+        cut_off["lineItems"] = {"nodes": [{}] * LINE_ITEMS_LIMIT,
+                                "pageInfo": {"hasNextPage": True}}
+
+        with self.assertRaisesRegex(RuntimeError, "#1001 has more than"):
+            self.fetch(token_response(), orders_response(order_node(2), cut_off))
+
+    def test_order_with_all_line_items_is_kept(self):
+        whole = order_node(1)
+        whole["lineItems"] = {"nodes": [{}] * 3, "pageInfo": {"hasNextPage": False}}
+
+        orders, _ = self.fetch(token_response(), orders_response(whole))
+
+        self.assertEqual(len(orders[0].payload["lineItems"]["nodes"]), 3)
 
     def test_requests_one_token_per_fetch(self):
         _, requests = self.fetch(

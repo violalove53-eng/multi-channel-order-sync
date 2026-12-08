@@ -12,11 +12,18 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at      TIMESTAMPTZ NOT NULL,
     paid_at         TIMESTAMPTZ,
     shipped_at      TIMESTAMPTZ,
+    cancelled_at    TIMESTAMPTZ,
+    tracking        JSONB NOT NULL DEFAULT '[]', -- [{carrier, number, url, shipped_at}], one per tracking number
     raw_payload     JSONB NOT NULL,              -- source record, verbatim
     first_seen_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (source, source_order_id)             -- the idempotency key
 );
+
+-- Upgrade an orders table created before these columns existed.
+-- No migration tool yet: re-running this whole file is safe and brings an old table up to date.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking JSONB NOT NULL DEFAULT '[]';
 
 CREATE TABLE IF NOT EXISTS watermarks (
     source         TEXT PRIMARY KEY,

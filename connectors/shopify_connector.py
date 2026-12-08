@@ -11,33 +11,56 @@ from core.connector import OrderConnector
 from core.models import RawOrder
 
 API_VERSION = "2026-10"
-PAGE_SIZE = 50
+
+# Per order: line items, fulfillments (one per shipment), tracking numbers per fulfillment.
+# An order with more line items than LINE_ITEMS_LIMIT makes fetch_orders raise
+# rather than store a cut-off raw_payload (SEC-005); raise the limit if that happens.
+LINE_ITEMS_LIMIT = 30
+FULFILLMENTS_LIMIT = 5
+TRACKING_LIMIT = 3
+
+# Orders per page. Shopify refuses any single query whose *requested* cost is
+# over 1,000 points, and nested lists multiply: a list costs about
+# 2 + first x (cost of one item), each object inside costs 1. One order here is
+# about 1 + 2 (total price) + (2 + 30 x 3 + 1) (line items) + 5 x (1 + 3) (fulfillments)
+# = 116, so 8 orders is about 930. Raising LINE_ITEMS_LIMIT means lowering this.
+# Shopify refunds the unused part, so small orders don't actually cost that much.
+PAGE_SIZE = 8
 
 ORDERS_QUERY = """
-query ShopifyOrders($first: Int!, $queryStr: String, $after: String) {
+query ShopifyOrders($first: Int!, $queryStr: String, $after: String,
+                    $lineItems: Int!, $fulfillments: Int!, $tracking: Int!) {
   orders(first: $first, after: $after, query: $queryStr, sortKey: UPDATED_AT) {
     edges {
       node {
-	id
-	name
-	createdAt
-	updatedAt
-	displayFinancialStatus
-	displayFulfillmentStatus
-   	currencyCode
-	totalPriceSet {  shopMoney {  amount currencyCode  }  }
-	lineItems(first: 20) {
-	  nodes {
-	    title
-	    quantity
-	    sku
-	    originalUnitPriceSet {  shopMoney {  amount currencyCode  } }
-	}
+        id
+        name
+        createdAt
+        updatedAt
+        processedAt
+        cancelledAt
+        displayFinancialStatus
+        displayFulfillmentStatus
+        currencyCode
+        totalPriceSet { shopMoney { amount currencyCode } }
+        lineItems(first: $lineItems) {
+          nodes {
+            title
+            quantity
+            sku
+            originalUnitPriceSet { shopMoney { amount currencyCode } }
+          }
+          pageInfo { hasNextPage }
+        }
+        fulfillments(first: $fulfillments) {
+          status
+          createdAt
+          trackingInfo(first: $tracking) { company number url }
+        }
       }
     }
-  }
     pageInfo { hasNextPage endCursor }
- } 
+  }
 }
 """
 
@@ -133,7 +156,10 @@ class ShopifyConnector(OrderConnector):
         while True:  # Keep paging until Shopify says there is no next page, so a full sync gets every order
             payload = json.dumps({"query": ORDERS_QUERY,
                                   "variables": {"first": PAGE_SIZE, "queryStr": query_str,
-                                                "after": after}}).encode()
+                                                "after": after,
+                                                "lineItems": LINE_ITEMS_LIMIT,
+                                                "fulfillments": FULFILLMENTS_LIMIT,
+                                                "tracking": TRACKING_LIMIT}}).encode()
             req = urllib.request.Request(
                 f"https://{self.store_domain}/admin/api/{API_VERSION}/graphql.json",
                 data=payload,
@@ -147,6 +173,12 @@ class ShopifyConnector(OrderConnector):
             page = data["data"]["orders"]
             for edge in page["edges"]:
                 node = edge["node"]
+                if node.get("lineItems", {}).get("pageInfo", {}).get("hasNextPage"):
+                    # Fail the run (the watermark stays put) instead of storing a cut-off order
+                    raise RuntimeError(
+                        f"Shopify order {node.get('name')} has more than {LINE_ITEMS_LIMIT} "
+                        "line items; raise LINE_ITEMS_LIMIT (and lower PAGE_SIZE) in "
+                        "connectors/shopify_connector.py")
                 orders.append(RawOrder(
                     source="shopify",
                     source_order_id=node["id"],  # Use the gid as the unique key, not a display name like #1004

@@ -26,9 +26,9 @@ TERMINAL_STATUSES = ("CANCELLED", "REFUNDED")
 UPSERT_SQL = """
 INSERT INTO orders (
     source, source_order_id, buyer_name, status, total_amount, currency,
-    price_tier, created_at, paid_at, shipped_at, raw_payload
+    price_tier, created_at, paid_at, shipped_at, cancelled_at, tracking, raw_payload
 )
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
 ON CONFLICT (source, source_order_id) DO UPDATE SET
     buyer_name   = EXCLUDED.buyer_name,
     status       = EXCLUDED.status,
@@ -38,6 +38,8 @@ ON CONFLICT (source, source_order_id) DO UPDATE SET
     created_at   = EXCLUDED.created_at,
     paid_at      = EXCLUDED.paid_at,
     shipped_at   = EXCLUDED.shipped_at,
+    cancelled_at = EXCLUDED.cancelled_at,
+    tracking     = EXCLUDED.tracking,
     raw_payload  = EXCLUDED.raw_payload,
     last_seen_at = now()
 WHERE (
@@ -53,11 +55,11 @@ WHERE (
     )
     AND (orders.buyer_name, orders.status, orders.total_amount, orders.currency,
          orders.price_tier, orders.created_at, orders.paid_at, orders.shipped_at,
-         orders.raw_payload)
+         orders.cancelled_at, orders.tracking, orders.raw_payload)
         IS DISTINCT FROM
         (EXCLUDED.buyer_name, EXCLUDED.status, EXCLUDED.total_amount, EXCLUDED.currency,
          EXCLUDED.price_tier, EXCLUDED.created_at, EXCLUDED.paid_at, EXCLUDED.shipped_at,
-         EXCLUDED.raw_payload)
+         EXCLUDED.cancelled_at, EXCLUDED.tracking, EXCLUDED.raw_payload)
 RETURNING (xmax = 0) AS inserted
 """
 
@@ -85,7 +87,8 @@ def write_orders(conn, orders: list[CanonicalOrder]) -> WriteResult:
             row = conn.execute(UPSERT_SQL, (
                 order.source, order.source_order_id, order.buyer_name, order.status,
                 order.total_amount, order.currency, order.price_tier, order.created_at,
-                order.paid_at, order.shipped_at, json.dumps(order.raw_payload),
+                order.paid_at, order.shipped_at, order.cancelled_at,
+                json.dumps(order.tracking), json.dumps(order.raw_payload),
             )).fetchone()
             if row is None:
                 result.skipped += 1
