@@ -267,9 +267,9 @@ class StatusMappingDocTests(unittest.TestCase):
         return rows
 
     def test_lookup_tables_match_the_code(self):
-        self.assertEqual(self.table_after("**Step 1: `TERMINAL_BY_FINANCIAL`**"), TERMINAL_BY_FINANCIAL)
-        self.assertEqual(self.table_after("**Step 2: `PAYMENT_PROGRESS`**"), PAYMENT_PROGRESS)
-        doc_fulfillment = self.table_after("**Step 2: `FULFILLMENT_PROGRESS`**")
+        self.assertEqual(self.table_after("**Tier 1: `TERMINAL_BY_FINANCIAL`**"), TERMINAL_BY_FINANCIAL)
+        self.assertEqual(self.table_after("**Tier 3: `PAYMENT_PROGRESS`**"), PAYMENT_PROGRESS)
+        doc_fulfillment = self.table_after("**Tier 3: `FULFILLMENT_PROGRESS`**")
         self.assertEqual(
             {k: (None if v == "not shipped" else v) for k, v in doc_fulfillment.items()},
             FULFILLMENT_PROGRESS,

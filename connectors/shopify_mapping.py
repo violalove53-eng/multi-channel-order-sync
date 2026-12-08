@@ -27,7 +27,7 @@ from core.models import CanonicalOrder, RawOrder
 # Flowchart and examples: docs/status-mapping.md
 
 
-# Step 1 table: payment statuses that mean the order is over.
+# Tier 1 table: payment statuses that mean the order is over.
 # If the payment status is one of these, nothing else matters.
 TERMINAL_BY_FINANCIAL = {
     "REFUNDED": "REFUNDED",    # all the money went back to the buyer
@@ -36,7 +36,7 @@ TERMINAL_BY_FINANCIAL = {
 # VOIDED is not in this table: Shopify says a voided payment can leave the order
 # open (e.g. the buyer then pays another way), so only cancelledAt makes it CANCELLED.
 
-# Step 2 table A: how far the payment got, for orders that aren't over.
+# Tier 3 table A: how far the payment got, for orders that aren't over.
 PAYMENT_PROGRESS = {
     "PENDING": "UNPAID",              # payment still processing, or a manual method like bank transfer
     "AUTHORIZED": "UNPAID",           # card checked and held, but the money hasn't been taken yet
@@ -46,7 +46,7 @@ PAYMENT_PROGRESS = {
     "PARTIALLY_REFUNDED": "PAID",     # some money went back, but the order still stands
 }
 
-# Step 2 table B: how far the shipping got.
+# Tier 3 table B: how far the shipping got.
 # Only a complete shipment moves an order forward; None means "not shipped yet",
 # so for those values shipping adds nothing and the payment decides.
 FULFILLMENT_PROGRESS = {
@@ -77,25 +77,26 @@ FORWARD_ORDER = ["UNPAID", "PAID", "SHIPPED", "DELIVERED"]
 
 def map_status(financial: str | None, fulfillment: str | None,
                *, cancelled: bool = False) -> str:
-    """Turn Shopify's two status fields into one of our statuses.
+    """Turn Shopify's status fields into one of our statuses.
 
-    It asks two simple questions:
+    Three tiers, checked in this order. The first one that answers wins.
 
-      1. Is the order over, i.e. refunded or cancelled?
-         If so, return that and stop. This check comes first because a
-         finished order stays finished: a refunded order may well have been
-         shipped earlier, and we still want it to read REFUNDED, not SHIPPED.
-         First the payment status (REFUNDED, EXPIRED), then
-         `cancelled` (Shopify's cancelledAt is set): a cancelled order reads
-         CANCELLED even while its payment status still says PAID, e.g. before
-         the refund goes through.
+      Tier 1: the payment status says the order is over.
+          REFUNDED -> REFUNDED, EXPIRED -> CANCELLED, whatever the shipping says:
+          a refunded order that shipped earlier still reads REFUNDED.
+          VOIDED is not here; see Tier 3.
 
-      2. If not, how far did the payment get (UNPAID or PAID), and how far
-         did the shipping get (SHIPPED or not yet)? Return whichever got
-         further. For example, an order shipped before it was paid
-         (cash on delivery) reads SHIPPED.
+      Tier 2: the order was cancelled (`cancelled`: Shopify's cancelledAt is set).
+          -> CANCELLED, even while the payment status still says PAID,
+          e.g. before the refund goes through.
 
-    Raises ValueError for any value it doesn't know, including None.
+      Tier 3: the order isn't over.
+          Take how far the payment got (UNPAID or PAID; VOIDED counts as UNPAID)
+          and how far the shipping got (SHIPPED or not yet), and return
+          whichever got further. An order shipped before it was paid
+          (cash on delivery) reads SHIPPED.
+
+    Before Tier 1, any value it doesn't know, including None, raises ValueError.
     Shopify's order data doesn't say when goods arrive, so DELIVERED never comes from here.
     """
     # Step 0: refuse anything we don't recognise, rather than guess
@@ -104,14 +105,15 @@ def map_status(financial: str | None, fulfillment: str | None,
     if fulfillment not in KNOWN_FULFILLMENT:
         raise ValueError(f"unknown Shopify displayFulfillmentStatus: {fulfillment!r}")
 
-    # Step 1: is the order over? -> REFUNDED or CANCELLED, whatever the shipping says
-    # 1a: the payment status says so; 1b: the order was cancelled (cancelledAt set)
+    # Tier 1: the payment status says the order is over -> REFUNDED or CANCELLED
     if financial in TERMINAL_BY_FINANCIAL:
         return TERMINAL_BY_FINANCIAL[financial]
+
+    # Tier 2: the order was cancelled (cancelledAt set) -> CANCELLED, even if paid
     if cancelled:
         return "CANCELLED"
 
-    # Step 2: how far did payment and shipping each get?
+    # Tier 3: not over -> how far did payment and shipping each get?
     payment = PAYMENT_PROGRESS[financial]          # "UNPAID" or "PAID"
     shipping = FULFILLMENT_PROGRESS[fulfillment]   # "SHIPPED" or None
 
