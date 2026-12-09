@@ -8,6 +8,8 @@ Run from the project root:
     python3 -m unittest -v
 """
 
+import copy
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -26,41 +28,97 @@ class FakeResult:
 
 
 class FakeConn:
-    """Understands only the watermark SQL and the orders upsert."""
+    """Understands only the SQL the sync sends, and behaves like one transaction.
 
-    def __init__(self, watermarks=None, fail_order_write=False):
-        self.watermarks = dict(watermarks or {})
-        self.orders = {}
+    Writes go to a pending copy of the tables; commit() keeps them, rollback()
+    throws them away, and savepoints undo just one row. watermarks, orders,
+    sync_runs and failed_records show what's committed, like a second reader would.
+    """
+
+    def __init__(self, watermarks=None, fail_order_write=False, bad_row_ids=()):
+        self._committed = {"watermarks": dict(watermarks or {}), "orders": {},
+                           "sync_runs": {}, "failed_records": []}
+        self._pending = copy.deepcopy(self._committed)
+        self._savepoint = None
         self.commits = 0
         self.rollbacks = 0
         self.writes = 0
         self.fail_order_write = fail_order_write
+        # Orders whose INSERT fails like a Postgres data error (SQLSTATE 22003)
+        self.bad_row_ids = set(bad_row_ids)
 
-    def execute(self, sql, params):
+    @property
+    def watermarks(self):
+        return self._committed["watermarks"]
+
+    @property
+    def orders(self):
+        return self._committed["orders"]
+
+    @property
+    def sync_runs(self):
+        return self._committed["sync_runs"]
+
+    @property
+    def failed_records(self):
+        return self._committed["failed_records"]
+
+    def execute(self, sql, params=None):
         sql = " ".join(sql.split())
+        state = self._pending
+        if sql == "SAVEPOINT write_order":
+            self._savepoint = copy.deepcopy(state["orders"])
+            return FakeResult(None)
+        if sql == "ROLLBACK TO SAVEPOINT write_order":
+            state["orders"] = self._savepoint
+            return FakeResult(None)
+        if sql == "RELEASE SAVEPOINT write_order":
+            self._savepoint = None
+            return FakeResult(None)
         if sql.startswith("SELECT last_synced_at FROM watermarks"):
             (source,) = params
-            value = self.watermarks.get(source)
+            value = state["watermarks"].get(source)
             return FakeResult((value,) if value is not None else None)
         if sql.startswith("INSERT INTO watermarks"):
             source, last_synced_at = params
-            self.watermarks[source] = last_synced_at
+            state["watermarks"][source] = last_synced_at
             self.writes += 1
             return FakeResult(None)
         if sql.startswith("INSERT INTO orders"):
             if self.fail_order_write:
                 raise RuntimeError("database down")
             source, source_order_id = params[0], params[1]
-            inserted = (source, source_order_id) not in self.orders
-            self.orders[(source, source_order_id)] = params
+            if source_order_id in self.bad_row_ids:
+                raise FakeDataError("bigint out of range")
+            inserted = (source, source_order_id) not in state["orders"]
+            state["orders"][(source, source_order_id)] = params
             return FakeResult((inserted,))
+        if sql.startswith("INSERT INTO sync_runs"):
+            run_id = len(state["sync_runs"]) + 1
+            state["sync_runs"][run_id] = {"source": params[0], "status": "running"}
+            return FakeResult((run_id,))
+        if sql.startswith("UPDATE sync_runs"):
+            status, error, fetched, inserted, updated, skipped, failed, run_id = params
+            state["sync_runs"][run_id].update(
+                status=status, error=error, fetched=fetched, inserted=inserted,
+                updated=updated, skipped=skipped, failed=failed)
+            return FakeResult(None)
+        if sql.startswith("INSERT INTO failed_records"):
+            state["failed_records"].append(dict(params))
+            return FakeResult(None)
         raise AssertionError(f"unexpected SQL: {sql}")
 
     def commit(self):
         self.commits += 1
+        self._committed = copy.deepcopy(self._pending)
 
     def rollback(self):
         self.rollbacks += 1
+        self._pending = copy.deepcopy(self._committed)
+
+
+class FakeDataError(Exception):
+    sqlstate = "22003"
 
 
 class FakeShopify:
@@ -191,14 +249,81 @@ class SyncShopifyTests(unittest.TestCase):
         self.assertEqual(conn.writes, 0)
         self.assertEqual(conn.rollbacks, 1)
 
-    def test_unknown_shopify_status_fails_the_run_and_keeps_watermark(self):
+    # --- SEC-007: one bad order is set aside, the rest go on ------------------
+
+    def test_unknown_shopify_status_goes_to_failed_records_and_rest_is_written(self):
         bad = order(2, T0 + timedelta(minutes=5))
         bad.payload["displayFinancialStatus"] = "SOMETHING_NEW"
         conn = FakeConn({"shopify": T0})
-        with self.assertRaises(ValueError):
-            sync_shopify(conn, FakeShopify([order(1, T0 + timedelta(minutes=1)), bad]))
+        result = sync_shopify(conn, FakeShopify([order(1, T0 + timedelta(minutes=1)), bad]))
+        self.assertEqual(set(conn.orders), {("shopify", "gid://shopify/Order/1")})
+        self.assertEqual(len(conn.failed_records), 1)
+        failed = conn.failed_records[0]
+        self.assertEqual(failed["source_order_id"], "gid://shopify/Order/2")
+        self.assertIn("SOMETHING_NEW", failed["error"])
+        self.assertEqual(json.loads(failed["raw_payload"]), bad.payload)
+        self.assertEqual(failed["run_id"], result.run_id)
+        # The watermark moves past the bad order; it's kept in failed_records
+        self.assertEqual(conn.watermarks["shopify"], T0 + timedelta(minutes=5))
+        self.assertEqual(result.status, "partial")
+
+    def test_row_the_database_rejects_goes_to_failed_records(self):
+        conn = FakeConn(bad_row_ids={"gid://shopify/Order/2"})
+        result = sync_shopify(conn, FakeShopify([
+            order(1, T0), order(2, T0 + timedelta(minutes=1)), order(3, T0 + timedelta(minutes=2)),
+        ]))
+        self.assertEqual(set(conn.orders), {
+            ("shopify", "gid://shopify/Order/1"),
+            ("shopify", "gid://shopify/Order/3"),
+        })
+        self.assertEqual([f["source_order_id"] for f in conn.failed_records],
+                         ["gid://shopify/Order/2"])
+        self.assertIn("bigint out of range", conn.failed_records[0]["error"])
+        self.assertEqual((result.counts.inserted, result.counts.failed), (2, 1))
+
+    # --- SEC-007: every run is logged in sync_runs ------------------------------
+
+    def test_clean_run_is_logged_ok_with_counts(self):
+        conn = FakeConn()
+        result = sync_shopify(conn, FakeShopify([order(1, T0), order(2, T0)]))
+        run = conn.sync_runs[result.run_id]
+        self.assertEqual(run["status"], "ok")
+        self.assertEqual((run["fetched"], run["inserted"], run["updated"],
+                          run["skipped"], run["failed"]), (2, 2, 0, 0, 0))
+        self.assertIsNone(run["error"])
+        self.assertEqual(conn.failed_records, [])
+
+    def test_partial_run_is_logged_with_failed_count(self):
+        bad = order(2, T0)
+        bad.payload["totalPriceSet"]["shopMoney"]["amount"] = "not a number"
+        conn = FakeConn()
+        result = sync_shopify(conn, FakeShopify([order(1, T0), bad]))
+        run = conn.sync_runs[result.run_id]
+        self.assertEqual((run["status"], run["fetched"], run["inserted"], run["failed"]),
+                         ("partial", 2, 1, 1))
+
+    def test_fetch_failure_is_logged_as_failed_run(self):
+        class Boom(FakeShopify):
+            def fetch_orders(self, since):
+                raise RuntimeError("Shopify down")
+
+        conn = FakeConn({"shopify": T0})
+        with self.assertRaises(RuntimeError):
+            sync_shopify(conn, Boom([]))
+        (run,) = conn.sync_runs.values()
+        self.assertEqual(run["status"], "failed")
+        self.assertIn("Shopify down", run["error"])
+
+    def test_database_failure_keeps_nothing_from_the_run(self):
+        # Not a problem with one row, so nothing is set aside: the whole run stops
+        conn = FakeConn({"shopify": T0}, fail_order_write=True)
+        with self.assertRaises(RuntimeError):
+            sync_shopify(conn, FakeShopify([order(1, T0 + timedelta(minutes=5))]))
+        self.assertEqual(conn.failed_records, [])
         self.assertEqual(conn.watermarks["shopify"], T0)
-        self.assertEqual(conn.orders, {})
+        (run,) = conn.sync_runs.values()
+        self.assertEqual((run["status"], run["fetched"]), ("failed", 1))
+        self.assertIn("database down", run["error"])
 
 
 if __name__ == "__main__":

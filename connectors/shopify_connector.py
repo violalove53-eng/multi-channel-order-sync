@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Callable
 from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 from core.connector import OrderConnector
 from core.models import RawOrder
+from core.retry import RetryableError, retry
 
 API_VERSION = "2026-10"
 
@@ -97,6 +102,68 @@ def _urlopen(req: urllib.request.Request, timeout: float):
     return _OPENER.open(req, timeout=timeout)
 
 
+# GraphQL error codes that mean "try again later", not "your request is wrong".
+# Shopify answers both with HTTP 200 and puts the code in errors[].extensions.code.
+TRANSIENT_GRAPHQL_CODES = {"THROTTLED", "INTERNAL_SERVER_ERROR"}
+
+
+def _retry_after(exc: urllib.error.HTTPError) -> float | None:
+    """Seconds from a Retry-After header, if the response has a usable one."""
+    value = exc.headers.get("Retry-After") if exc.headers else None
+    try:
+        return float(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def _throttle_wait(data: dict) -> float | None:
+    """How long until the cost bucket holds enough points for this query again.
+
+    Shopify returns extensions.cost with requestedQueryCost and throttleStatus
+    {currentlyAvailable, restoreRate (points per second)}. None if it's missing.
+    """
+    try:
+        cost = data["extensions"]["cost"]
+        status = cost["throttleStatus"]
+        missing = float(cost["requestedQueryCost"]) - float(status["currentlyAvailable"])
+        return max(missing, 0.0) / float(status["restoreRate"])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _transient_codes(errors: list) -> set[str]:
+    codes = set()
+    for error in errors:
+        code = (error.get("extensions") or {}).get("code") if isinstance(error, dict) else None
+        if code in TRANSIENT_GRAPHQL_CODES:
+            codes.add(code)
+    return codes
+
+
+def _post_json_once(req: urllib.request.Request, timeout: float) -> dict:
+    """One request. Raises RetryableError for anything that may pass if we wait."""
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        # 429: rate limited. 5xx: Shopify's side. Other 4xx (bad credentials,
+        # bad request) would fail the same way again, so they aren't retried.
+        if exc.code == 429 or exc.code >= 500:
+            raise RetryableError(f"Shopify answered HTTP {exc.code}",
+                                 _retry_after(exc)) from exc
+        raise
+    except (urllib.error.URLError, ConnectionError, TimeoutError,
+            http.client.HTTPException) as exc:
+        raise RetryableError(f"network error talking to Shopify: {exc}") from exc
+    errors = data.get("errors") if isinstance(data, dict) else None
+    if errors:
+        codes = _transient_codes(errors)
+        if codes:
+            raise RetryableError(f"Shopify GraphQL {', '.join(sorted(codes))}",
+                                 _throttle_wait(data))
+    return data
+
+
 def _load_dotenv(path: str = ".env") -> None:
     try:
         with open(path, encoding="utf-8") as fh:
@@ -112,10 +179,16 @@ def _load_dotenv(path: str = ".env") -> None:
 
 class ShopifyConnector(OrderConnector):
 
-    def __init__(self, store_domain: str, client_id: str, client_secret:str) -> None:
+    def __init__(self, store_domain: str, client_id: str, client_secret:str,
+                 *, sleep: Callable[[float], None] = time.sleep) -> None:
         self.store_domain = store_domain
         self.client_id = client_id
         self.client_secret = client_secret
+        self._sleep = sleep  # tests pass a fake so retries don't really wait
+
+    def _post_json(self, req: urllib.request.Request, timeout: float) -> dict:
+        """Send req, retrying rate limits, 5xx and dropped connections (SEC-007)."""
+        return retry(lambda: _post_json_once(req, timeout), sleep=self._sleep)
 
     @classmethod
     def from_env(cls) -> "ShopifyConnector":
@@ -140,8 +213,7 @@ class ShopifyConnector(OrderConnector):
             data=body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             method="POST")
-        with _urlopen(req, timeout=30) as resp:
-            data = json.load(resp)
+        data = self._post_json(req, timeout=30)
         print("granted scopes:", data.get("scope"))  # For tonight's acceptance check: must include read_orders; delete this line once it works
         return data["access_token"]
 
@@ -166,8 +238,8 @@ class ShopifyConnector(OrderConnector):
                 headers={"Content-Type": "application/json",
                          "X-Shopify-Access-Token": token},
                 method="POST")
-            with _urlopen(req, timeout=60) as resp:
-                data = json.load(resp)
+            # One page at a time: a throttle on page 5 retries page 5, not the whole fetch
+            data = self._post_json(req, timeout=60)
             if "errors" in data:
                 raise RuntimeError(f"Shopify GraphQL errors: {data['errors']}")
             page = data["data"]["orders"]

@@ -21,6 +21,7 @@ Design notes: [docs/design.md](docs/design.md)
 - **Idempotent upsert** — every order is keyed by `(source, source_order_id)`. Re-running a sync skips unchanged records and upserts ones carrying a newer state. Order status is monotonic: a late, stale record can never move an order backwards.
 - **Watermark incremental sync** — each connector stores a `last_synced_at` watermark and only fetches newer data, with a deliberate 15-minute overlap window. Overlap duplicates are absorbed by idempotency.
 - **Schema mapping** — each source has one mapping table into the canonical order model. Raw payloads are stored verbatim (`raw_payload`) so mappings can be fixed and replayed.
+- **Failure handling** — rate limits, 5xx and dropped connections are retried with exponential backoff, waiting as long as Shopify's throttle status says. One order that can't be mapped or written goes to `failed_records` (raw payload + error) and the rest of the batch is kept. Every run writes a `sync_runs` row with its counts and status (`ok`, `partial`, `failed`).
 
 ## Numbers
 
@@ -34,7 +35,7 @@ _(to be filled in after the first full sync)_
 
 ```
 connectors/   one connector per source (tiktok_csv, shopify_api)
-core/         normalize, idempotent writer, watermark store
+core/         idempotent writer, retry, sync_runs / failed_records log
 sync/         one sync job per source (sync_shopify: watermark -> fetch -> map -> write)
 db/           schema.sql
 docs/         design.md — full design notes

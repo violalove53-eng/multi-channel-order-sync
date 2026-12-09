@@ -50,3 +50,14 @@ CREATE TABLE IF NOT EXISTS failed_records (
     failed_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     resolved_at  TIMESTAMPTZ
 );
+
+-- SEC-007: sync_runs records how each run ended; failed_records says which order failed and in which run.
+-- status: 'running' while a run is going (a crash leaves it so), then
+--         'ok' (every record written), 'partial' (some records went to failed_records),
+--         or 'failed' (the run stopped; nothing from it was kept, error says why).
+ALTER TABLE sync_runs ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'running';
+ALTER TABLE sync_runs ADD COLUMN IF NOT EXISTS error TEXT;
+ALTER TABLE failed_records ADD COLUMN IF NOT EXISTS source_order_id TEXT;
+ALTER TABLE failed_records ADD COLUMN IF NOT EXISTS sync_run_id BIGINT REFERENCES sync_runs (id);
+CREATE INDEX IF NOT EXISTS failed_records_open
+    ON failed_records (source, source_order_id) WHERE resolved_at IS NULL;
