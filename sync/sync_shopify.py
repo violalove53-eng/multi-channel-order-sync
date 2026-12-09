@@ -1,10 +1,19 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from connectors.shopify_connector import ShopifyConnector
 from connectors.shopify_mapping import map_shopify_order
-from core.writer import write_orders
+from core.writer import WriteResult, write_orders
 
 OVERLAP = timedelta(minutes=15)
+
+
+@dataclass
+class SyncResult:
+    """What one sync_shopify run did, so the caller can print or log it."""
+    fetched: int
+    written: WriteResult
+    watermark: datetime | None   # the watermark after this run (None: still no watermark)
 
 
 def load_watermark(conn, source: str) -> datetime | None:
@@ -30,7 +39,7 @@ def save_watermark(conn, source: str, last_synced_at: datetime) -> None:
     conn.commit()
 
 
-def sync_shopify(conn, shopify: ShopifyConnector) -> None:
+def sync_shopify(conn, shopify: ShopifyConnector) -> SyncResult:
     # 1. Load the last saved watermark; None on the first run
     since = load_watermark(conn, "shopify")
 
@@ -53,8 +62,10 @@ def sync_shopify(conn, shopify: ShopifyConnector) -> None:
     # write_orders upserts on (source, source_order_id), so duplicates from the rewind
     # or a retry update or skip the existing row instead of inserting a new one.
     # It commits once for the whole batch and rolls back if any row fails.
-    write_orders(conn, [map_shopify_order(order) for order in orders])
+    written = write_orders(conn, [map_shopify_order(order) for order in orders])
 
     # 6. Only after the whole batch is written, save max_seen back to the watermarks table
     if max_seen is not None and max_seen != since:
         save_watermark(conn, "shopify", max_seen)
+
+    return SyncResult(fetched=len(orders), written=written, watermark=max_seen)
