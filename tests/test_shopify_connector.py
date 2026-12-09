@@ -280,6 +280,7 @@ class RedirectTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(b"{}")
 
+            # Handle GET and POST the same way, so the test catches the redirect either way
             do_POST = do_GET
 
             def log_message(self, *args):
