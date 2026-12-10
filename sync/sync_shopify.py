@@ -15,6 +15,7 @@ class SyncResult:
     run_id: int
     status: str          # 'ok' or 'partial' (some records went to failed_records)
     counts: RunCounts
+    watermark: datetime | None = None   # the watermark after this run (None: still no watermark)
 
 
 def load_watermark(conn, source: str) -> datetime | None:
@@ -128,4 +129,4 @@ def sync_shopify(conn, shopify: ShopifyConnector) -> SyncResult:
 
     status = "partial" if counts.failed else "ok"
     finish_run(conn, run_id, status, counts)
-    return SyncResult(run_id, status, counts)
+    return SyncResult(run_id, status, counts, max_seen)
