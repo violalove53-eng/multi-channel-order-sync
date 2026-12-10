@@ -31,13 +31,38 @@ _(to be filled in after the first full sync)_
 - Duplicates absorbed on re-run:
 - Full-sync duration:
 
+## Local database
+
+`docker-compose.yml` starts PostgreSQL 16 on localhost and loads `db/schema.sql` on first start:
+
+```
+docker compose up -d --wait
+```
+
+- Connection string: `postgresql://postgres:postgres@localhost:5432/orders` (dev-only password; the port is bound to localhost only).
+- Port 5432 already in use? Set `ORDER_SYNC_DB_PORT=5433` in your shell or `.env`, and use that port in the connection string.
+- Data lives in the `pgdata` volume, so `docker compose down` keeps it and `docker compose down -v` deletes it.
+- **`db/schema.sql` runs automatically only when the volume is empty.** After a schema change, re-run it (it's safe to re-run; it upgrades an existing database):
+
+  ```
+  docker compose exec -T db psql -U postgres -d orders -f /docker-entrypoint-initdb.d/01-schema.sql
+  ```
+
+  Or start over with `docker compose down -v && docker compose up -d --wait`, which deletes all local data.
+
+Run the Postgres-backed tests against it (needs `pip install "psycopg[binary]"`; each test builds and drops its own schema):
+
+```
+ORDER_SYNC_TEST_DSN=postgresql://postgres:postgres@localhost:5432/orders python3 -m unittest -v
+```
+
 ## Layout
 
 ```
 connectors/   one connector per source (tiktok_csv, shopify_api)
 core/         idempotent writer, retry, sync_runs / failed_records log
 sync/         one sync job per source (sync_shopify: watermark -> fetch -> map -> write)
-db/           schema.sql
+db/           schema.sql (docker-compose.yml at the root runs a local Postgres with it)
 docs/         design.md — full design notes
 sample_data/  fake sample exports (real exports are gitignored, they contain buyer PII)
 ```
