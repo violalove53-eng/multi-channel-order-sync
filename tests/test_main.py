@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import main
-from core.writer import WriteResult
+from core.sync_log import RunCounts
 from sync.sync_shopify import SyncResult
 
 T0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
@@ -39,12 +39,18 @@ class DatabaseUrlTests(unittest.TestCase):
 class SummaryTests(unittest.TestCase):
 
     def test_counts_and_watermark(self):
-        text = main.summary(SyncResult(9, WriteResult(inserted=9), T0))
-        self.assertIn("fetched 9 orders: 9 inserted, 0 updated, 0 unchanged", text)
+        text = main.summary(SyncResult(7, "ok", RunCounts(fetched=9, inserted=9), T0))
+        self.assertIn("sync run 7: ok", text)
+        self.assertIn("fetched 9 orders: 9 inserted, 0 updated, 0 unchanged, 0 failed", text)
         self.assertIn("2026-12-08T12:00:00+00:00", text)
 
+    def test_partial_run_shows_failed_count(self):
+        text = main.summary(SyncResult(8, "partial", RunCounts(fetched=3, inserted=2, failed=1), T0))
+        self.assertIn("sync run 8: partial", text)
+        self.assertIn("2 inserted, 0 updated, 0 unchanged, 1 failed", text)
+
     def test_no_watermark_yet(self):
-        self.assertIn("watermark: none", main.summary(SyncResult(0, WriteResult(), None)))
+        self.assertIn("watermark: none", main.summary(SyncResult(1, "ok", RunCounts(), None)))
 
 
 class MainTests(unittest.TestCase):
@@ -62,7 +68,7 @@ class MainTests(unittest.TestCase):
 
         conn = MagicMock()
         conn.__enter__.return_value = conn
-        result = SyncResult(2, WriteResult(inserted=2), T0)
+        result = SyncResult(1, "ok", RunCounts(fetched=2, inserted=2), T0)
 
         with patch.dict(os.environ, {}, clear=True), \
              patch.object(main.ShopifyConnector, "from_env", side_effect=from_env), \

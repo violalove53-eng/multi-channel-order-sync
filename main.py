@@ -39,10 +39,12 @@ def connect(url: str):
 
 
 def summary(result: SyncResult) -> str:
-    w = result.written
+    c = result.counts
     return (
-        f"fetched {result.fetched} orders: "
-        f"{w.inserted} inserted, {w.updated} updated, {w.skipped} unchanged\n"
+        f"sync run {result.run_id}: {result.status}\n"
+        f"fetched {c.fetched} orders: "
+        f"{c.inserted} inserted, {c.updated} updated, {c.skipped} unchanged, "
+        f"{c.failed} failed (see failed_records)\n"
         f"watermark: {result.watermark.isoformat() if result.watermark else 'none'}"
     )
 

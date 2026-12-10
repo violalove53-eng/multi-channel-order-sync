@@ -143,14 +143,39 @@ class WriteOrdersPostgresTests(unittest.TestCase):
         self.assertEqual(result.updated, 1)
         self.assertEqual(self.rows()[0][3], 0)
 
-    # --- one transaction per batch ----------------------------------------
+    # --- one bad row doesn't sink the batch (SEC-007) ------------------------
 
-    def test_failure_mid_batch_writes_nothing(self):
+    def test_bad_status_is_skipped_and_rest_is_written(self):
         write_orders(self.conn, [order(1, status="UNPAID")])
-        with self.assertRaises(ValueError):
-            write_orders(self.conn, [order(1, status="PAID"), order(2), order(3, status="LOST")])
-        self.assertEqual(len(self.rows()), 1)
-        self.assertEqual(self.status_of(1), "UNPAID")
+        result = write_orders(self.conn, [order(1, status="PAID"), order(2), order(3, status="LOST")])
+        self.assertEqual((result.inserted, result.updated), (1, 1))
+        self.assertEqual([f.source_order_id for f in result.failed], ["gid://shopify/Order/3"])
+        self.assertIn("LOST", result.failed[0].error)
+        self.assertEqual(len(self.rows()), 2)
+        self.assertEqual(self.status_of(1), "PAID")
+
+    def test_row_postgres_rejects_is_undone_alone(self):
+        # 2**63 doesn't fit in BIGINT: Postgres raises a data error (SQLSTATE 22003)
+        # mid-batch, and only that row is undone
+        result = write_orders(self.conn, [order(1), order(2, amount=2**63), order(3)])
+        self.assertEqual(result.inserted, 2)
+        self.assertEqual([f.source_order_id for f in result.failed], ["gid://shopify/Order/2"])
+        self.assertIn("out of range", result.failed[0].error)
+        self.assertEqual([r[1] for r in self.rows()],
+                         ["gid://shopify/Order/1", "gid://shopify/Order/3"])
+
+    def test_database_error_writes_nothing(self):
+        # Not about one row (the column is gone), so the whole batch is undone
+        self.conn.execute("ALTER TABLE orders DROP COLUMN tracking")
+        self.conn.commit()
+        with self.assertRaises(psycopg.errors.UndefinedColumn):
+            write_orders(self.conn, [order(1), order(2)])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM orders").fetchone()[0], 0)
+
+    def test_commit_false_leaves_the_transaction_to_the_caller(self):
+        write_orders(self.conn, [order(1)], commit=False)
+        self.conn.rollback()
+        self.assertEqual(self.rows(), [])
 
     def test_sources_do_not_collide(self):
         tiktok = CanonicalOrder(

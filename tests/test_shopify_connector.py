@@ -13,6 +13,7 @@ import os
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,6 +33,7 @@ from connectors.shopify_connector import (
     _RefuseRedirect,
 )
 from core.models import RawOrder
+from core.retry import RetryableError
 
 URLOPEN = "connectors.shopify_connector._urlopen"
 
@@ -261,6 +263,85 @@ class FetchOrdersTest(unittest.TestCase):
         self.assertEqual(len(token_requests), 1)
 
 
+class RetryTest(unittest.TestCase):
+    """SEC-007: rate limits and passing failures are retried, one request at a time."""
+
+    def setUp(self):
+        self.waits = []
+        self.connector = ShopifyConnector("test-store.myshopify.com", "id", "secret",
+                                          sleep=self.waits.append)
+
+    def fetch(self, *responses):
+        with patch(URLOPEN, side_effect=list(responses)) as urlopen:
+            with redirect_stdout(io.StringIO()):
+                orders = self.connector.fetch_orders(None)
+        return orders, urlopen.call_count
+
+    @staticmethod
+    def http_error(code, retry_after=None):
+        headers = {"Retry-After": retry_after} if retry_after is not None else {}
+        return urllib.error.HTTPError("https://x", code, "err", headers, None)
+
+    @staticmethod
+    def throttled(requested=930, available=130, restore_rate=100):
+        return fake_response({
+            "errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}],
+            "extensions": {"cost": {
+                "requestedQueryCost": requested,
+                "throttleStatus": {"maximumAvailable": 2000,
+                                   "currentlyAvailable": available,
+                                   "restoreRate": restore_rate}}},
+        })
+
+    def test_graphql_throttle_waits_for_the_bucket_and_retries_that_page(self):
+        orders, calls = self.fetch(
+            token_response(),
+            orders_response(order_node(1), has_next_page=True, end_cursor="c1"),
+            self.throttled(requested=930, available=130, restore_rate=100),
+            orders_response(order_node(2)),
+        )
+        self.assertEqual([o.payload["name"] for o in orders], ["#1001", "#1002"])
+        self.assertEqual(calls, 4)          # page 1 is not fetched again
+        self.assertEqual(self.waits, [8.0])  # (930 - 130) points / 100 per second
+
+    def test_http_429_uses_retry_after(self):
+        orders, _ = self.fetch(token_response(), self.http_error(429, "2"),
+                               orders_response(order_node(1)))
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(self.waits, [2.0])
+
+    def test_5xx_and_dropped_connection_back_off(self):
+        orders, _ = self.fetch(
+            token_response(),
+            self.http_error(503),
+            urllib.error.URLError(ConnectionResetError("reset by peer")),
+            orders_response(order_node(1)),
+        )
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(self.waits, [1.0, 2.0])
+
+    def test_token_request_is_retried_too(self):
+        orders, _ = self.fetch(TimeoutError("timed out"), token_response(),
+                               orders_response(order_node(1)))
+        self.assertEqual(len(orders), 1)
+
+    def test_gives_up_after_five_tries(self):
+        with self.assertRaisesRegex(RetryableError, "HTTP 503"):
+            self.fetch(token_response(), *[self.http_error(503) for _ in range(5)])
+        self.assertEqual(self.waits, [1.0, 2.0, 4.0, 8.0])
+
+    def test_bad_credentials_are_not_retried(self):
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fetch(self.http_error(401))
+        self.assertEqual(self.waits, [])
+
+    def test_other_graphql_errors_are_not_retried(self):
+        with self.assertRaisesRegex(RuntimeError, "GraphQL errors"):
+            self.fetch(token_response(), fake_response(
+                {"errors": [{"message": "Field 'x' doesn't exist"}]}))
+        self.assertEqual(self.waits, [])
+
+
 class RedirectTest(unittest.TestCase):
     """SEC-003: the access token must never follow a redirect to another host.
 
@@ -280,6 +361,7 @@ class RedirectTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(b"{}")
 
+            # Handle GET and POST the same way, so the test catches the redirect either way
             do_POST = do_GET
 
             def log_message(self, *args):
