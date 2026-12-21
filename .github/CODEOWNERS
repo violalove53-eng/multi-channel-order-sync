@@ -1,0 +1,3 @@
+# The review tier rules and CI must be approved by the repo owner.
+/.review-tiers  @violalove53-eng
+/.github/       @violalove53-eng
