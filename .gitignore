@@ -18,3 +18,8 @@ build/
 __pycache__/
 *.pyc
 .venv/
+
+# Test and CI tool output
+.coverage
+coverage.xml
+mutants/

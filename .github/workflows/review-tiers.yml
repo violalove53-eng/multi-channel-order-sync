@@ -1,0 +1,198 @@
+# Risk-tiered PR checks. See docs/review-tiers.md.
+#
+# 1. Find the files the PR changes.
+# 2. Read .review-tiers from the BASE branch (not the PR) and pick the tier.
+# 3. Run more checks for higher tiers:
+#      low       pytest
+#      standard  + diff coverage (80% of changed lines) + bandit (new findings only)
+#      high      + mutmut on changed source files (report only) + size warning
+name: review-tiers
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-tiers-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres # CI-only throwaway database
+          POSTGRES_DB: orders
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d orders"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    env:
+      BASE_REF: ${{ github.base_ref }}
+      ORDER_SYNC_TEST_DSN: postgresql://postgres:postgres@localhost:5432/orders
+      MAX_CHANGED_LINES: "400"
+      DIFF_COVERAGE_MIN: "80"
+
+    steps:
+      - name: Check out (full history, to diff against the base branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Pick the review tier (rules come from the base branch)
+        id: tier
+        run: |
+          BASE="origin/$BASE_REF"
+          git fetch --no-tags origin "$BASE_REF"
+
+          git diff --name-only "$BASE"...HEAD > changed.txt
+          git diff --name-only --diff-filter=d "$BASE"...HEAD -- '*.py' > changed_py.txt
+          echo "Changed files:"; cat changed.txt
+
+          # The rules AND the script that applies them come from the base branch,
+          # so a PR can't change either for itself. On the very first PR they
+          # aren't on the base yet: rules then default to "everything high".
+          git show "$BASE:.review-tiers" > "$RUNNER_TEMP/base-review-tiers" 2>/dev/null || rm -f "$RUNNER_TEMP/base-review-tiers"
+          git show "$BASE:.github/scripts/review_tier.py" > "$RUNNER_TEMP/review_tier.py" 2>/dev/null \
+            || cp .github/scripts/review_tier.py "$RUNNER_TEMP/review_tier.py"
+
+          python "$RUNNER_TEMP/review_tier.py" "$RUNNER_TEMP/base-review-tiers" changed.txt >> "$GITHUB_STEP_SUMMARY"
+
+          lines=$(git diff --numstat "$BASE"...HEAD | awk '$1 != "-" { n += $1 + $2 } END { print n + 0 }')
+          echo "lines=$lines" >> "$GITHUB_OUTPUT"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Changed lines (added + deleted): **$lines**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r .github/requirements-ci.txt
+
+      - name: "All tiers: pytest (with coverage)"
+        run: python -m pytest -q --cov=. --cov-report=xml --cov-report=term
+
+      - name: "Standard+: diff coverage"
+        if: steps.tier.outputs.tier != 'low'
+        run: |
+          diff-cover coverage.xml --compare-branch="origin/$BASE_REF" \
+            --fail-under="$DIFF_COVERAGE_MIN" --format markdown:diff-cover.md
+          status=$?
+          { echo; echo "### Diff coverage (need $DIFF_COVERAGE_MIN%)"; cat diff-cover.md; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+        shell: bash {0}
+
+      - name: "Standard+: bandit (only findings new vs base, medium severity and up)"
+        if: steps.tier.outputs.tier != 'low'
+        run: |
+          set -euo pipefail
+          if [ ! -s changed_py.txt ]; then
+            echo "No changed Python files." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          mapfile -t files < changed_py.txt
+
+          # Scan the same files as they are on the base branch, to use as a baseline.
+          base_dir="$RUNNER_TEMP/base-src"
+          git worktree add --detach "$base_dir" "origin/$BASE_REF"
+          base_files=()
+          for f in "${files[@]}"; do [ -f "$base_dir/$f" ] && base_files+=("$f"); done
+          baseline=()
+          if [ ${#base_files[@]} -gt 0 ]; then
+            (cd "$base_dir" && bandit -q -f json -o "$GITHUB_WORKSPACE/bandit-base.json" "${base_files[@]}") || true
+            baseline=(-b bandit-base.json)
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if bandit -ll "${baseline[@]}" "${files[@]}"; then
+            echo "### Bandit: no new medium/high findings" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Bandit: new medium/high findings, see the job log" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: "High: PR size"
+        if: steps.tier.outputs.tier == 'high'
+        env:
+          LINES: ${{ steps.tier.outputs.lines }}
+        run: |
+          if [ "$LINES" -gt "$MAX_CHANGED_LINES" ]; then
+            msg="This high-tier PR changes $LINES lines (over $MAX_CHANGED_LINES). Consider splitting it."
+            echo "::warning::$msg"
+            { echo; echo "### Size: $msg"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: "High: mutation testing on changed source files (report only)"
+        if: steps.tier.outputs.tier == 'high'
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # Source files only: no tests, no CI scripts, no empty __init__.py.
+          grep -Ev '^(tests/|\.github/)' changed_py.txt | while read -r f; do
+            [ -s "$f" ] && echo "$f"
+          done > mutate.txt || true
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -s mutate.txt ]; then
+            echo "### Mutation testing: no changed source files to mutate" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "[mutmut]"
+            echo "source_paths="
+            sed 's/^/    /' mutate.txt
+            echo "also_copy="
+            # Everything tracked at the top level, so the tests find what they read.
+            git ls-files | cut -d/ -f1 | sort -u | while read -r p; do
+              if [ -d "$p" ]; then echo "    $p/"; else echo "    $p"; fi
+            done
+          } > setup.cfg
+          cat setup.cfg
+
+          mutmut run > mutmut.log 2>&1 || true
+          tail -n 5 mutmut.log
+          mutmut results --all true > mutmut-results.txt 2>/dev/null || true
+
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import collections
+          statuses = collections.Counter()
+          survived = []
+          for line in open("mutmut-results.txt"):
+              name, sep, status = line.strip().rpartition(": ")
+              if not sep:
+                  continue
+              statuses[status] += 1
+              if status == "survived":
+                  survived.append(name)
+          total = sum(statuses.values())
+          killed = statuses.get("killed", 0)
+          files = ", ".join(f"`{l.strip()}`" for l in open("mutate.txt"))
+          print(f"### Mutation testing (report only): {files}")
+          if not total:
+              print("mutmut produced no results; see the job log.")
+          else:
+              print(f"Killed **{killed} of {total}** mutants ({100 * killed // total}%). "
+                    + ", ".join(f"{k}: {v}" for k, v in sorted(statuses.items())))
+              if survived:
+                  print("\nSurvived (tests didn't notice the change), first 30:")
+                  for name in survived[:30]:
+                      print(f"- `{name}`")
+                  print("\nSee one with `mutmut show <name>` locally.")
+          EOF
