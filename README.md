@@ -62,6 +62,8 @@ Needs Python 3.10+ and a running Postgres (any recent version).
 
 Tests: `python3 -m unittest -v`. The Postgres tests run only when `ORDER_SYNC_TEST_DSN` points at a scratch database, e.g. `ORDER_SYNC_TEST_DSN=postgresql://localhost/order_sync_test`.
 
+Pull requests are checked by a risk-tiered CI: the paths a PR changes decide which checks run. See [docs/review-tiers.md](docs/review-tiers.md).
+
 ## Numbers
 
 _(to be filled in after the first full sync)_
