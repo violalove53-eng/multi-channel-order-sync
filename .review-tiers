@@ -1,0 +1,28 @@
+# Review tiers: which checks a pull request needs, by the paths it changes.
+# CI reads this file from the base branch (main), never from the PR,
+# so a PR cannot lower its own tier. See docs/review-tiers.md.
+#
+# Format: one "<glob> <tier>" per line. Tiers: low, standard, high.
+# A file gets the highest tier of every rule it matches.
+# Files that match no rule are "standard". The PR gets the highest tier
+# of all the files it changes.
+
+# Money, order status mapping and the Shopify token: connectors/
+connectors/**              high
+# Database writes, sync log and the watermark
+core/writer.py             high
+core/sync_log.py           high
+core/models.py             high
+sync/**                    high
+db/**                      high
+# Dependencies, local infra, secrets/PII ignore rules
+requirements.txt           high
+docker-compose.yml         high
+.gitignore                 high
+# CI and these rules themselves
+.github/**                 high
+.review-tiers              high
+
+# Docs only
+docs/**                    low
+*.md                       low
